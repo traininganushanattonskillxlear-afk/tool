@@ -217,6 +217,7 @@ export function AdminPortal({
     onChangeNav('student_register');
     setPasswordInitialCode(verifyCode);
     setPasswordTargetUser(matched);
+    params.delete('mode');
     params.delete('reset_uid');
     params.delete('verify');
     params.delete('reg');

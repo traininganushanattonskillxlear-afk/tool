@@ -77,14 +77,12 @@ export function ChangePasswordModal({
   const [enteredCode, setEnteredCode] = useState(
     () => initialVerificationCode || existingPending?.verificationCode || ''
   );
-  const [verificationUrl, setVerificationUrl] = useState(
-    () =>
-      existingPending?.verificationUrl ||
-      buildPasswordResetVerificationUrl({
-        uid: effectiveUid,
-        code: existingPending?.verificationCode || verificationCode,
-        registerNumber,
-      })
+  const [verificationUrl, setVerificationUrl] = useState(() =>
+    buildPasswordResetVerificationUrl({
+      uid: effectiveUid,
+      code: existingPending?.verificationCode || verificationCode,
+      registerNumber,
+    })
   );
   const [emailPrepared, setEmailPrepared] = useState(Boolean(existingPending));
   const [updatedPassword, setUpdatedPassword] = useState<string | null>(null);

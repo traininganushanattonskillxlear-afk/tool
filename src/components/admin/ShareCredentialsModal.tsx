@@ -255,13 +255,11 @@ export function ShareCredentialsModal({
         const existing = getPendingPasswordReset(user.uid);
         const verificationCode = existing?.verificationCode || generateVerificationCode();
         const newPassword = existing?.newPassword || generateSecurePassword();
-        const verificationUrl =
-          existing?.verificationUrl ||
-          buildPasswordResetVerificationUrl({
-            uid: user.uid,
-            code: verificationCode,
-            registerNumber,
-          });
+        const verificationUrl = buildPasswordResetVerificationUrl({
+          uid: user.uid,
+          code: verificationCode,
+          registerNumber,
+        });
         savePendingPasswordReset({
           uid: user.uid,
           registerNumber,

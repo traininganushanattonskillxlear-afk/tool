@@ -25,8 +25,8 @@ const SECONDARY_APP_NAME = 'skillx_account_provisioner';
 export const INSTITUTION_NAME = 'nattonskillxjunior';
 export const STUDENT_LOGIN_DOMAIN = 'skillxjunior.in';
 export const ADMIN_RECOVERY_EMAIL = 'juniornattonskillx@gmail.com';
-export const PLATFORM_LOGIN_URL = 'https://learningtool-tau.vercel.app/';
-export const STUDENT_PORTAL_LOGIN_URL = 'https://learningtool-tau.vercel.app/?login=student';
+export const PLATFORM_LOGIN_URL = 'https://tool-three-beta.vercel.app/';
+export const STUDENT_PORTAL_LOGIN_URL = 'https://tool-three-beta.vercel.app/?login=student';
 
 function getSecondaryFirebase(): { app: FirebaseApp; auth: Auth; db: Firestore } {
   const existing = getApps().find((a) => a.name === SECONDARY_APP_NAME);
@@ -326,7 +326,15 @@ export function buildPasswordResetVerificationUrl(params: {
   code: string;
   registerNumber?: string;
 }): string {
-  const url = new URL(STUDENT_PORTAL_LOGIN_URL);
+  const isPrivatePreview =
+    typeof window !== 'undefined' &&
+    /(^|\.)(ais-dev|ais-pre)-.*\.run\.app$/i.test(window.location.hostname);
+  const baseOrigin =
+    typeof window !== 'undefined' && window.location.origin && !isPrivatePreview
+      ? window.location.origin
+      : PLATFORM_LOGIN_URL;
+  const url = new URL(baseOrigin);
+  url.searchParams.set('mode', 'reset-password');
   url.searchParams.set('reset_uid', params.uid);
   url.searchParams.set('verify', params.code);
   if (params.registerNumber) {
@@ -359,11 +367,11 @@ export function buildPasswordResetEmailMessage(params: {
   lines.push(`Login Email: ${params.email}`);
   lines.push('');
   lines.push(`Verification Code: ${params.verificationCode}`);
-  lines.push(`New Generated Password: ${params.newPassword}`);
+  lines.push(`New Password (pending until confirmed): ${params.newPassword}`);
   lines.push(`Verification Link: ${params.verificationUrl}`);
   lines.push(`Student Portal Link: ${portalUrl}`);
   lines.push('');
-  lines.push('Enter the verification code in the Admin Panel to apply this new password and share it automatically with parents.');
+  lines.push('Click the Verification Link above to verify your Admin email and return to the app to apply this new password. Once updated, the new password becomes active for login and automatically appears when sharing to parents.');
   return lines.join('\n');
 }
 
