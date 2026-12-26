@@ -71,6 +71,7 @@ export function ChangePasswordModal({
   const [newPassword, setNewPassword] = useState(
     () => existingPending?.newPassword || generateSecurePassword()
   );
+  const [confirmPassword, setConfirmPassword] = useState(() => newPassword);
   const [verificationCode, setVerificationCode] = useState(
     () => existingPending?.verificationCode || generateVerificationCode()
   );
@@ -154,6 +155,7 @@ export function ChangePasswordModal({
     const nextCode = generateVerificationCode();
     const nextPwd = generateSecurePassword();
     persistResetPacket(nextCode, nextPwd);
+    setConfirmPassword(nextPwd);
     setEnteredCode(nextCode);
     setEmailPrepared(true);
     setNotice(
@@ -188,20 +190,23 @@ export function ChangePasswordModal({
     setNotice(null);
     const trimmedCurrent = currentPassword.trim();
     const trimmedNext = newPassword.trim();
+    const trimmedConfirm = confirmPassword.trim();
     const trimmedCode = enteredCode.trim();
 
+    if (!trimmedCurrent) {
+      setErrorMsg('Enter the student’s current password.');
+      return;
+    }
     if (trimmedNext.length < 6) {
       setErrorMsg('New password must be at least 6 characters.');
       return;
     }
-    if (!trimmedCode || trimmedCode !== verificationCode) {
-      setErrorMsg(`Enter the matching 6-digit verification code (${verificationCode}) before updating.`);
+    if (trimmedNext !== trimmedConfirm) {
+      setErrorMsg('New password and confirm password do not match.');
       return;
     }
-    if (!trimmedCurrent) {
-      setErrorMsg(
-        `This past student does not have a saved current password yet. Enter the student's current password once to apply "${trimmedNext}" to their real Firebase login — after that it will auto-fill automatically when sharing.`
-      );
+    if (trimmedCode && trimmedCode !== verificationCode) {
+      setErrorMsg(`Verification code does not match (${verificationCode}).`);
       return;
     }
 
@@ -213,6 +218,7 @@ export function ChangePasswordModal({
         newPassword: trimmedNext,
       });
       setCurrentPassword(trimmedNext);
+      setConfirmPassword(trimmedNext);
       setUpdatedPassword(trimmedNext);
       clearPendingPasswordReset(effectiveUid);
       onPasswordChanged(trimmedNext);
@@ -448,20 +454,7 @@ export function ChangePasswordModal({
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
-                  Enter Verification Code
-                </label>
-                <input
-                  type="text"
-                  value={enteredCode}
-                  onChange={(e) => setEnteredCode(e.target.value.trim())}
-                  placeholder="6-digit code"
-                  className="w-full px-3 py-2 text-sm font-mono bg-[#F8FAFC] border border-slate-200 rounded-lg tracking-widest"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
-                  New Easy Password (6+ chars)
+                  New Password (6+ chars)
                 </label>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -484,7 +477,11 @@ export function ChangePasswordModal({
                   />
                   <button
                     type="button"
-                    onClick={() => persistResetPacket(verificationCode, generateSecurePassword())}
+                    onClick={() => {
+                      const nextPwd = generateSecurePassword();
+                      persistResetPacket(verificationCode, nextPwd);
+                      setConfirmPassword(nextPwd);
+                    }}
                     className="p-2 border border-slate-200 rounded-lg bg-white text-slate-600 hover:text-[#0284C7] cursor-pointer shrink-0"
                     title="Generate new easy password"
                   >
@@ -492,6 +489,32 @@ export function ChangePasswordModal({
                   </button>
                 </div>
               </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
+                  Confirm Password
+                </label>
+                <input
+                  type={showPasswords ? 'text' : 'password'}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3 py-2 text-sm font-mono bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                Verification Code (optional for signed-in Admin)
+              </label>
+              <input
+                type="text"
+                value={enteredCode}
+                onChange={(e) => setEnteredCode(e.target.value.trim())}
+                placeholder="6-digit code"
+                className="w-full px-3 py-1.5 text-xs font-mono bg-[#F8FAFC] border border-slate-200 rounded-lg tracking-widest"
+              />
             </div>
           </div>
 
@@ -502,7 +525,7 @@ export function ChangePasswordModal({
             className="w-full inline-flex items-center justify-center gap-2 py-2.5 bg-[#0B1B4A] text-white text-xs font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-50"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
-            {saving ? 'Updating Real Password...' : 'Verify Code & Update Real Password'}
+            {saving ? 'Updating Password...' : 'Reset & Save Password'}
           </button>
         </div>
       </div>

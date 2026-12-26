@@ -15,7 +15,18 @@ import {
   X,
 } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
-import { ADMIN_RECOVERY_EMAIL } from '../lib/adminUserProvisioning.ts';
+import {
+  ADMIN_RECOVERY_EMAIL,
+  changeUserPasswordByAdmin,
+  getStudentLoginUrl,
+  usernameToAuthEmail,
+} from '../lib/adminUserProvisioning.ts';
+import {
+  clearPendingPasswordReset,
+  queuePasswordForAdminSync,
+  readLocalStudentPasswords,
+  writeLocalStudentPasswords,
+} from '../lib/curriculumService.ts';
 import { SAMPLE_PUBLIC_CLASSES, SHOWCASE_LESSON_SAMPLE } from '../lib/seedData.ts';
 
 interface LandingPageProps {
@@ -85,6 +96,20 @@ export function LandingPage({
     if (typeof window === 'undefined') return '';
     return new URLSearchParams(window.location.search).get('reg')?.trim() || '';
   });
+  const [resetTargetUid] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('reset_uid')?.trim() || '';
+  });
+  const [resetUsername, setResetUsername] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('reg')?.trim() || '';
+  });
+  const [resetCurrentPassword, setResetCurrentPassword] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetSuccessPassword, setResetSuccessPassword] = useState<string | null>(null);
+  const [showResetPasswords, setShowResetPasswords] = useState(false);
+  const [showAdminSyncSignIn, setShowAdminSyncSignIn] = useState(false);
   const [studentOnlyEntry] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
@@ -167,6 +192,59 @@ export function LandingPage({
 
   if (hasResetVerificationLink) {
     const adminEmailValue = email || ADMIN_RECOVERY_EMAIL;
+    const handleDirectPasswordReset = async (e: FormEvent) => {
+      e.preventDefault();
+      setLocalError(null);
+      setLocalNotice(null);
+      const userOrReg = resetUsername.trim();
+      const curr = resetCurrentPassword.trim();
+      const next = resetNewPassword.trim();
+      const conf = resetConfirmPassword.trim();
+
+      if (!userOrReg) {
+        setLocalError('Enter the student username or Register No. (e.g., na001).');
+        return;
+      }
+      if (!curr) {
+        setLocalError('Enter the current password.');
+        return;
+      }
+      if (next.length < 6) {
+        setLocalError('New password must be at least 6 characters.');
+        return;
+      }
+      if (next !== conf) {
+        setLocalError('New password and confirm password do not match.');
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        await changeUserPasswordByAdmin({
+          email: usernameToAuthEmail(userOrReg),
+          currentPassword: curr,
+          newPassword: next,
+        });
+        if (resetTargetUid) {
+          const existingMap = readLocalStudentPasswords();
+          writeLocalStudentPasswords({ ...existingMap, [resetTargetUid]: next });
+          queuePasswordForAdminSync(resetTargetUid, next);
+          clearPendingPasswordReset(resetTargetUid);
+        }
+        setResetSuccessPassword(next);
+        setResetCurrentPassword('');
+        setResetNewPassword('');
+        setResetConfirmPassword('');
+        setLocalNotice(
+          `Password updated successfully for ${userOrReg}! Sign in to the Admin Panel below to sync it across all devices, or log in directly in the Student Portal.`
+        );
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : 'Unable to reset password.');
+      } finally {
+        setSubmitting(false);
+      }
+    };
+
     return (
       <div className="min-h-[100dvh] bg-[#F4F8FC] text-[#0B1B4A] flex flex-col items-center justify-center p-4 sm:p-6">
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
@@ -190,19 +268,38 @@ export function LandingPage({
                 nattonskillxjunior
               </p>
               <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">
-                Verify Email &amp; Change Password
+                Reset Password
               </h1>
               <p className="text-xs text-slate-500">
                 {resetTargetReg
-                  ? `Password reset verification for ${resetTargetReg}. `
-                  : 'Password reset verification opened. '}
-                Verify your admin email to open the password change screen.
+                  ? `Update the password for ${resetTargetReg} and it will be saved for sharing.`
+                  : 'Enter the username, current password, new password, and confirm password.'}
               </p>
             </div>
 
             {localNotice && (
-              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs px-3.5 py-2.5 rounded-lg leading-relaxed">
-                {localNotice}
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs px-3.5 py-3 rounded-lg leading-relaxed space-y-2">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {localNotice}
+                </p>
+                {resetSuccessPassword && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <a
+                      href={getStudentLoginUrl()}
+                      className="inline-flex items-center justify-center px-3 py-1.5 bg-[#00A8E8] text-[#06102E] text-xs font-semibold rounded-md hover:bg-sky-300"
+                    >
+                      Open Student Portal
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminSyncSignIn(true)}
+                      className="inline-flex items-center justify-center px-3 py-1.5 bg-[#0B1B4A] text-white text-xs font-semibold rounded-md hover:bg-[#132866] cursor-pointer"
+                    >
+                      Sync to Admin Panel
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -212,110 +309,197 @@ export function LandingPage({
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => void onSignInGoogle()}
-              className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] transition-colors cursor-pointer"
-            >
-              Verify &amp; Continue with Google
-            </button>
-
-            <div className="flex items-center gap-3 text-[11px] text-slate-400">
-              <div className="flex-1 h-px bg-slate-200" />
-              <span>or use email</span>
-              <div className="flex-1 h-px bg-slate-200" />
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                setLocalError(null);
-                setLocalNotice(null);
-                setSubmitting(true);
-                void onSignInEmail(adminEmailValue, password)
-                  .catch((err) => {
-                    setLocalError(err instanceof Error ? err.message : 'Unable to verify and sign in.');
-                  })
-                  .finally(() => setSubmitting(false));
-              }}
-              className="space-y-3.5"
-            >
-              <div>
-                <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
-                  Admin Email
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            {!showAdminSyncSignIn ? (
+              <form onSubmit={(e) => void handleDirectPasswordReset(e)} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
+                    Username / Register No.
+                  </label>
                   <input
-                    type="email"
+                    type="text"
                     required
-                    value={adminEmailValue}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder={ADMIN_RECOVERY_EMAIL}
-                    autoComplete="email"
-                    className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8]"
+                    readOnly={Boolean(resetTargetReg)}
+                    value={resetUsername}
+                    onChange={(e) => setResetUsername(e.target.value)}
+                    placeholder="e.g., na001"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    className={`w-full px-3.5 py-2.5 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8] ${
+                      resetTargetReg ? 'bg-slate-100 text-[#0284C7] font-bold' : 'bg-[#F8FAFC]'
+                    }`}
                   />
                 </div>
-              </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter admin password"
-                    autoComplete="current-password"
-                    className="w-full pl-9 pr-10 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8]"
-                  />
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-[#0B1B4A]">
+                      Current Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowResetPasswords((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-[#0B1B4A] cursor-pointer"
+                    >
+                      {showResetPasswords ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                      {showResetPasswords ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showResetPasswords ? 'text' : 'password'}
+                      required
+                      value={resetCurrentPassword}
+                      onChange={(e) => setResetCurrentPassword(e.target.value)}
+                      placeholder="Enter current password"
+                      autoComplete="current-password"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
+                    New Password (6+ characters)
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showResetPasswords ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      placeholder="Enter new password"
+                      autoComplete="new-password"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">
+                    Confirm Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showResetPasswords ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={resetConfirmPassword}
+                      onChange={(e) => setResetConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      autoComplete="new-password"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00A8E8]/30 focus:border-[#00A8E8]"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Reset Password
+                </button>
+
+                <div className="text-center pt-1">
                   <button
                     type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B1B4A] cursor-pointer"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => {
+                      setLocalError(null);
+                      setShowAdminSyncSignIn(true);
+                    }}
+                    className="text-xs font-medium text-[#0284C7] hover:underline cursor-pointer"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    Admin? Sign in to open &amp; sync in Admin Panel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-3.5">
+                <button
+                  type="button"
+                  onClick={() => void onSignInGoogle()}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] transition-colors cursor-pointer"
+                >
+                  Continue with Google (Admin)
+                </button>
+
+                <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                  <div className="flex-1 h-px bg-slate-200" />
+                  <span>or use admin email</span>
+                  <div className="flex-1 h-px bg-slate-200" />
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setLocalError(null);
+                    setSubmitting(true);
+                    void onSignInEmail(adminEmailValue, password)
+                      .catch((err) => {
+                        setLocalError(err instanceof Error ? err.message : 'Unable to sign in.');
+                      })
+                      .finally(() => setSubmitting(false));
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="email"
+                      required
+                      value={adminEmailValue}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder={ADMIN_RECOVERY_EMAIL}
+                      autoComplete="email"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter admin password"
+                      autoComplete="current-password"
+                      className="w-full pl-9 pr-10 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#0B1B4A] cursor-pointer"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#00A8E8] text-[#06102E] text-sm font-semibold rounded-lg hover:bg-sky-300 cursor-pointer disabled:opacity-60"
+                  >
+                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    Sign In &amp; Open Admin Panel
+                  </button>
+                </form>
+
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminSyncSignIn(false)}
+                    className="text-xs font-medium text-slate-500 hover:text-[#0B1B4A] cursor-pointer"
+                  >
+                    ← Back to Reset Password form
                   </button>
                 </div>
               </div>
-
-              <button
-                type="submit"
-                disabled={submitting}
-                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#00A8E8] text-[#06102E] text-sm font-semibold rounded-lg hover:bg-sky-300 transition-colors cursor-pointer disabled:opacity-60"
-              >
-                {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                Verify &amp; Open Password Change
-              </button>
-            </form>
-
-            <div className="text-center pt-1">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => {
-                  setLocalError(null);
-                  setLocalNotice(null);
-                  setSubmitting(true);
-                  void onResetPassword(adminEmailValue)
-                    .then(() => {
-                      setLocalNotice(`Verification / reset email sent to ${adminEmailValue}.`);
-                    })
-                    .catch((err) => {
-                      setLocalError(err instanceof Error ? err.message : 'Unable to send reset email.');
-                    })
-                    .finally(() => setSubmitting(false));
-                }}
-                className="text-xs font-medium text-[#0284C7] hover:underline cursor-pointer disabled:opacity-50"
-              >
-                Send verification email to {adminEmailValue}
-              </button>
-            </div>
+            )}
           </div>
         </div>
         <p className="text-[11px] text-slate-400 mt-5">

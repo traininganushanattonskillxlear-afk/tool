@@ -11,11 +11,13 @@ import {
   LayoutDashboard,
   ListChecks,
   Loader2,
+  MessageCircle,
   Presentation,
+  RefreshCw,
   Search,
   UserCircle2,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   downloadAssignmentPdf,
   downloadLessonZip,
@@ -23,10 +25,20 @@ import {
   downloadQuizPdf,
   downloadTheoryPdf,
 } from '../lib/apiClient.ts';
+import { buildWhatsAppHref } from '../lib/adminUserProvisioning.ts';
+import {
+  buildWeeklyWeekendSummary,
+  buildWeekendAttendanceWhatsAppMessage,
+  formatAttendanceStatus,
+  formatReadableDate,
+  getDayOfWeekLabel,
+  isAttendedStatus,
+} from '../lib/attendanceUtils.ts';
 import {
   fetchAnswerKey,
   fetchAssignment,
   fetchPptContent,
+  fetchStudentAttendance,
   fetchVideoContent,
   updateUserProfile,
 } from '../lib/curriculumService.ts';
@@ -39,6 +51,7 @@ import {
 } from '../lib/weekendPrep.ts';
 import type {
   AttendanceRecord,
+  AttendanceStatus,
   Chapter,
   ClassLevel,
   Lesson,
@@ -53,6 +66,7 @@ export type StudentNavKey =
   | 'dashboard'
   | 'curriculum'
   | 'assignments'
+  | 'attendance'
   | 'progress'
   | 'downloads'
   | 'profile';
@@ -161,6 +175,72 @@ export function StudentPortal({
   const [profileError, setProfileError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const [liveAttendance, setLiveAttendance] = useState<AttendanceRecord[]>(attendanceRecords);
+  const [refreshingAttendance, setRefreshingAttendance] = useState(false);
+  const [attendanceUpdatedAt, setAttendanceUpdatedAt] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLiveAttendance(attendanceRecords);
+  }, [attendanceRecords]);
+
+  const refreshAttendanceNow = useCallback(async () => {
+    if (!profile.uid) return;
+    setRefreshingAttendance(true);
+    try {
+      const res = await fetchStudentAttendance(profile.uid);
+      setLiveAttendance(res.records);
+      setAttendanceUpdatedAt(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      );
+    } catch {
+      // Keep current records if offline/transiently unreachable
+    } finally {
+      setRefreshingAttendance(false);
+    }
+  }, [profile.uid]);
+
+  useEffect(() => {
+    if (activeNav === 'attendance' || activeNav === 'dashboard' || activeNav === 'progress') {
+      void refreshAttendanceNow();
+    }
+  }, [activeNav, refreshAttendanceNow]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAttendanceNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [refreshAttendanceNow]);
+
+  const weekendWeeks = useMemo(
+    () => buildWeeklyWeekendSummary(liveAttendance, { includeCurrentWeek: true }),
+    [liveAttendance]
+  );
+
+  const latestWeekend = weekendWeeks[0] || null;
+  const totalAttendedCount = useMemo(
+    () => liveAttendance.filter((r) => isAttendedStatus(r.status)).length,
+    [liveAttendance]
+  );
+  const overallAttendancePct =
+    liveAttendance.length > 0
+      ? Math.round((totalAttendedCount / liveAttendance.length) * 100)
+      : null;
+  const studentClassLabel =
+    classes.find((c) => c.id === (studentDirEntry?.classId || profile.classId || effectiveClassId))
+      ?.className || classes.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
+
+  const getAttendanceBadgeClass = (status?: AttendanceStatus | null) => {
+    if (status === 'present') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    if (status === 'late') return 'bg-amber-50 text-amber-700 border-amber-200';
+    if (status === 'absent') return 'bg-red-50 text-red-700 border-red-200';
+    if (status === 'excused') return 'bg-sky-50 text-sky-700 border-sky-200';
+    return 'bg-slate-50 text-slate-500 border-slate-200';
+  };
 
   useEffect(() => {
     setDisplayName(profile.name);
@@ -664,6 +744,100 @@ export function StudentPortal({
             </div>
           </div>
 
+          {/* Weekend Attendance (Saturday & Sunday) — fetched dynamically from Admin Panel */}
+          {latestWeekend && (() => {
+            const latestWaMsg = buildWeekendAttendanceWhatsAppMessage({
+              studentName: profile.name,
+              registerNumber: studentDirEntry?.registerNumber || undefined,
+              schoolName: studentDirEntry?.schoolName || undefined,
+              className: studentClassLabel,
+              saturdayDate: latestWeekend.saturdayDate,
+              sundayDate: latestWeekend.sundayDate,
+              saturdayStatus: latestWeekend.saturdayRecord?.status || null,
+              sundayStatus: latestWeekend.sundayRecord?.status || null,
+              saturdayNote: latestWeekend.saturdayRecord?.note || undefined,
+              sundayNote: latestWeekend.sundayRecord?.note || undefined,
+            });
+            const latestWaHref = buildWhatsAppHref(latestWaMsg, studentDirEntry?.phone);
+            return (
+              <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
+                <div className="h-1 w-full bg-[#7CB518]" />
+                <div className="p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#65A30D] mb-0.5">
+                        <CalendarCheck2 className="w-4 h-4" />
+                        Weekend Class Attendance · {latestWeekend.label}
+                      </div>
+                      <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                        Saturday &amp; Sunday Status
+                      </h2>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-600 tabular-nums mr-1">
+                        Rate: {overallAttendancePct !== null ? `${overallAttendancePct}%` : '—'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refreshAttendanceNow()}
+                        disabled={refreshingAttendance}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 bg-white rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${refreshingAttendance ? 'animate-spin' : ''}`} />
+                        Refresh
+                      </button>
+                      <a
+                        href={latestWaHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        WhatsApp Parent
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => onChangeNav('attendance')}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer px-1"
+                      >
+                        All Weeks
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${getAttendanceBadgeClass(latestWeekend.saturdayRecord?.status)}`}>
+                      <div>
+                        <div className="text-xs font-semibold opacity-80">Saturday Class</div>
+                        <div className="font-mono text-xs mt-0.5">{formatReadableDate(latestWeekend.saturdayDate)}</div>
+                        {latestWeekend.saturdayRecord?.note && (
+                          <div className="text-[11px] mt-1 opacity-85">{latestWeekend.saturdayRecord.note}</div>
+                        )}
+                      </div>
+                      <div className="text-sm font-bold text-right">
+                        {formatAttendanceStatus(latestWeekend.saturdayRecord?.status)}
+                      </div>
+                    </div>
+
+                    <div className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${getAttendanceBadgeClass(latestWeekend.sundayRecord?.status)}`}>
+                      <div>
+                        <div className="text-xs font-semibold opacity-80">Sunday Class</div>
+                        <div className="font-mono text-xs mt-0.5">{formatReadableDate(latestWeekend.sundayDate)}</div>
+                        {latestWeekend.sundayRecord?.note && (
+                          <div className="text-[11px] mt-1 opacity-85">{latestWeekend.sundayRecord.note}</div>
+                        )}
+                      </div>
+                      <div className="text-sm font-bold text-right">
+                        {formatAttendanceStatus(latestWeekend.sundayRecord?.status)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Weekend Study Plan: Saturday Homework (and Sunday Pre-Class Reading for staff/full access) */}
           {todayLesson && (() => {
             const satLesson = findPairedSaturdayLesson(todayLesson, currentLessons);
@@ -1161,6 +1335,213 @@ export function StudentPortal({
         </div>
       )}
 
+      {/* ATTENDANCE — Weekly Saturday & Sunday + Full History */}
+      {activeNav === 'attendance' && (() => {
+        const satAttendedCount = weekendWeeks.filter((w) =>
+          isAttendedStatus(w.saturdayRecord?.status)
+        ).length;
+        const sunAttendedCount = weekendWeeks.filter((w) =>
+          isAttendedStatus(w.sundayRecord?.status)
+        ).length;
+
+        return (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">
+                  My Class Attendance
+                </h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  nattonskillxjunior · Live Saturday &amp; Sunday attendance fetched from Admin Panel
+                  {attendanceUpdatedAt ? ` · Updated ${attendanceUpdatedAt}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshAttendanceNow()}
+                disabled={refreshingAttendance}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingAttendance ? 'animate-spin' : ''}`} />
+                {refreshingAttendance ? 'Refreshing...' : 'Refresh Attendance'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <div className="text-xs text-slate-500 mb-1">Attendance Rate</div>
+                <div className="font-display text-3xl font-bold text-[#0B1B4A] tabular-nums">
+                  {overallAttendancePct !== null ? `${overallAttendancePct}%` : '—'}
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <div className="text-xs text-slate-500 mb-1">Classes Attended</div>
+                <div className="font-display text-3xl font-bold text-emerald-700 tabular-nums">
+                  {totalAttendedCount}
+                  <span className="text-sm font-medium text-slate-400"> / {liveAttendance.length}</span>
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <div className="text-xs text-slate-500 mb-1">Saturdays Attended</div>
+                <div className="font-display text-3xl font-bold text-[#0284C7] tabular-nums">
+                  {satAttendedCount}
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <div className="text-xs text-slate-500 mb-1">Sundays Attended</div>
+                <div className="font-display text-3xl font-bold text-[#F15A29] tabular-nums">
+                  {sunAttendedCount}
+                </div>
+              </div>
+            </div>
+
+            {/* Every Week — Saturday & Sunday Summary */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                    Weekly Saturday &amp; Sunday Attendance
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Every week&apos;s Saturday and Sunday class status with one-click parent WhatsApp sharing.
+                  </p>
+                </div>
+                <span className="text-xs font-medium text-slate-500 tabular-nums">
+                  {weekendWeeks.length} week{weekendWeeks.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-[#F8FAFC] text-xs text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="px-6 py-3 font-medium">Weekend</th>
+                      <th className="px-4 py-3 font-medium">Saturday</th>
+                      <th className="px-4 py-3 font-medium">Sunday</th>
+                      <th className="px-4 py-3 font-medium">Notes</th>
+                      <th className="px-6 py-3 font-medium text-right">Share</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {weekendWeeks.map((week) => {
+                      const waMsg = buildWeekendAttendanceWhatsAppMessage({
+                        studentName: profile.name,
+                        registerNumber: studentDirEntry?.registerNumber || undefined,
+                        schoolName: studentDirEntry?.schoolName || undefined,
+                        className: studentClassLabel,
+                        saturdayDate: week.saturdayDate,
+                        sundayDate: week.sundayDate,
+                        saturdayStatus: week.saturdayRecord?.status || null,
+                        sundayStatus: week.sundayRecord?.status || null,
+                        saturdayNote: week.saturdayRecord?.note || undefined,
+                        sundayNote: week.sundayRecord?.note || undefined,
+                      });
+                      const waHref = buildWhatsAppHref(waMsg, studentDirEntry?.phone);
+                      const notes = [
+                        week.saturdayRecord?.note ? `Sat: ${week.saturdayRecord.note}` : '',
+                        week.sundayRecord?.note ? `Sun: ${week.sundayRecord.note}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+
+                      return (
+                        <tr key={week.key} className="hover:bg-slate-50">
+                          <td className="px-6 py-4 whitespace-nowrap">
+                            <div className="font-semibold text-[#0B1B4A]">{week.label}</div>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              {week.saturdayDate} &amp; {week.sundayDate}
+                            </div>
+                          </td>
+                          <td className="px-4 py-4 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 rounded-md border text-xs font-semibold ${getAttendanceBadgeClass(week.saturdayRecord?.status)}`}
+                            >
+                              {formatAttendanceStatus(week.saturdayRecord?.status)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-4 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 rounded-md border text-xs font-semibold ${getAttendanceBadgeClass(week.sundayRecord?.status)}`}
+                            >
+                              {formatAttendanceStatus(week.sundayRecord?.status)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-4 text-xs text-slate-600 max-w-xs">
+                            {notes || '—'}
+                          </td>
+                          <td className="px-6 py-4 text-right whitespace-nowrap">
+                            <a
+                              href={waHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              WhatsApp
+                            </a>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Complete Date-Wise Attendance History */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100">
+                <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                  All Attendance Records ({liveAttendance.length})
+                </h2>
+              </div>
+              {liveAttendance.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500">
+                  No attendance marked yet. Once your teacher saves attendance in the Admin Panel, it will appear here automatically.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm text-left">
+                    <thead className="bg-[#F8FAFC] text-xs text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="px-6 py-3 font-medium">Date</th>
+                        <th className="px-4 py-3 font-medium">Day</th>
+                        <th className="px-4 py-3 font-medium">Class</th>
+                        <th className="px-4 py-3 font-medium">Status</th>
+                        <th className="px-4 py-3 font-medium">Note</th>
+                        <th className="px-6 py-3 font-medium">Marked By</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {liveAttendance.map((r) => (
+                        <tr key={r.id}>
+                          <td className="px-6 py-3 font-mono text-xs tabular-nums whitespace-nowrap">{r.date}</td>
+                          <td className="px-4 py-3 text-xs text-slate-700 font-medium whitespace-nowrap">
+                            {getDayOfWeekLabel(r.date) || '—'}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                            {classes.find((c) => c.id === r.classId)?.className || r.classId}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded border text-xs font-semibold ${getAttendanceBadgeClass(r.status)}`}
+                            >
+                              {formatAttendanceStatus(r.status)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600">{r.note || '—'}</td>
+                          <td className="px-6 py-3 text-xs text-slate-500">{r.markedByName}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* PROGRESS */}
       {activeNav === 'progress' && (() => {
         const quizScores = progressList
@@ -1170,12 +1551,10 @@ export function StudentPortal({
           quizScores.length > 0
             ? `${Math.round(quizScores.reduce((a, b) => a + b, 0) / quizScores.length)}%`
             : '—';
-        const attendedCount = attendanceRecords.filter(
-          (r) => r.status === 'present' || r.status === 'late'
-        ).length;
+        const attendedCount = liveAttendance.filter((r) => isAttendedStatus(r.status)).length;
         const attendancePct =
-          attendanceRecords.length > 0
-            ? `${Math.round((attendedCount / attendanceRecords.length) * 100)}%`
+          liveAttendance.length > 0
+            ? `${Math.round((attendedCount / liveAttendance.length) * 100)}%`
             : '—';
 
         return (
@@ -1263,10 +1642,17 @@ export function StudentPortal({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-100">
+              <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-2">
                 <h2 className="font-display text-lg font-bold text-[#0B1B4A]">My Attendance History</h2>
+                <button
+                  type="button"
+                  onClick={() => onChangeNav('attendance')}
+                  className="text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                >
+                  Weekly Sat &amp; Sun View
+                </button>
               </div>
-              {attendanceRecords.length === 0 ? (
+              {liveAttendance.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-500">
                   No attendance marked yet. Your teacher will mark attendance here after class.
                 </div>
@@ -1276,20 +1662,24 @@ export function StudentPortal({
                     <thead className="bg-[#F8FAFC] text-xs text-slate-500 border-b border-slate-200">
                       <tr>
                         <th className="px-6 py-3 font-medium">Date</th>
-                        <th className="px-6 py-3 font-medium">Class</th>
-                        <th className="px-6 py-3 font-medium">Status</th>
-                        <th className="px-6 py-3 font-medium">Note</th>
+                        <th className="px-4 py-3 font-medium">Day</th>
+                        <th className="px-4 py-3 font-medium">Class</th>
+                        <th className="px-4 py-3 font-medium">Status</th>
+                        <th className="px-4 py-3 font-medium">Note</th>
                         <th className="px-6 py-3 font-medium">Marked By</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {attendanceRecords.map((r) => (
+                      {liveAttendance.map((r) => (
                         <tr key={r.id}>
                           <td className="px-6 py-3 font-mono text-xs tabular-nums">{r.date}</td>
-                          <td className="px-6 py-3 text-xs text-slate-600">
+                          <td className="px-4 py-3 text-xs text-slate-700 font-medium">
+                            {getDayOfWeekLabel(r.date) || '—'}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600">
                             {classes.find((c) => c.id === r.classId)?.className || r.classId}
                           </td>
-                          <td className="px-6 py-3 text-xs font-semibold capitalize">
+                          <td className="px-4 py-3 text-xs font-semibold capitalize">
                             <span
                               className={
                                 r.status === 'present'
@@ -1301,10 +1691,10 @@ export function StudentPortal({
                                       : 'text-sky-700'
                               }
                             >
-                              {r.status}
+                              {formatAttendanceStatus(r.status)}
                             </span>
                           </td>
-                          <td className="px-6 py-3 text-xs text-slate-600">{r.note || '—'}</td>
+                          <td className="px-4 py-3 text-xs text-slate-600">{r.note || '—'}</td>
                           <td className="px-6 py-3 text-xs text-slate-500">{r.markedByName}</td>
                         </tr>
                       ))}

@@ -1,5 +1,12 @@
-import { CalendarCheck2, CheckCircle2, Download, Loader2 } from 'lucide-react';
+import { CalendarCheck2, CheckCircle2, Download, Loader2, MessageCircle } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { buildWhatsAppHref } from '../../lib/adminUserProvisioning.ts';
+import {
+  buildWeekendAttendanceWhatsAppMessage,
+  formatShortDate,
+  getDayOfWeekLabel,
+  getWeekendPairForDate,
+} from '../../lib/attendanceUtils.ts';
 import { mergeClassesWithDefaults } from '../../lib/classOptions.ts';
 import { extractRegisterNumberFromUser, saveAttendanceBatch } from '../../lib/curriculumService.ts';
 import type {
@@ -122,9 +129,7 @@ export function AttendancePanel({
       });
       await onRefresh();
       setNotice(
-        res.synced
-          ? `Saved date-wise attendance for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate} (cloud synced).`
-          : `Saved date-wise attendance for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate} locally. Deploy updated firestore.rules to sync across all devices.`
+        `Saved date-wise attendance for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate}.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save attendance.');
@@ -173,16 +178,56 @@ export function AttendancePanel({
     };
   };
 
+  const selectedDayLabel = getDayOfWeekLabel(selectedDate);
+  const activeWeekend = useMemo(() => getWeekendPairForDate(selectedDate), [selectedDate]);
+
+  const getStudentWeekendInfo = (studentId: string) => {
+    const savedSat = attendanceRecords.find(
+      (r) => r.studentId === studentId && r.date === activeWeekend.saturday
+    );
+    const savedSun = attendanceRecords.find(
+      (r) => r.studentId === studentId && r.date === activeWeekend.sunday
+    );
+    const satStatus: AttendanceStatus | null =
+      selectedDate === activeWeekend.saturday && draftStatus[studentId]
+        ? draftStatus[studentId]
+        : savedSat?.status || null;
+    const sunStatus: AttendanceStatus | null =
+      selectedDate === activeWeekend.sunday && draftStatus[studentId]
+        ? draftStatus[studentId]
+        : savedSun?.status || null;
+    const satNote =
+      selectedDate === activeWeekend.saturday
+        ? (draftNotes[studentId] ?? savedSat?.note ?? '').trim()
+        : (savedSat?.note || '').trim();
+    const sunNote =
+      selectedDate === activeWeekend.sunday
+        ? (draftNotes[studentId] ?? savedSun?.note ?? '').trim()
+        : (savedSun?.note || '').trim();
+    return { satStatus, sunStatus, satNote, sunNote };
+  };
+
   const todayCount = (status: AttendanceStatus) =>
     visibleStudents.filter((s) => (draftStatus[s.uid] || 'present') === status).length;
 
+  const badgeTone = (status: AttendanceStatus | null) => {
+    if (status === 'present') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    if (status === 'late') return 'bg-amber-50 text-amber-700 border-amber-200';
+    if (status === 'absent') return 'bg-red-50 text-red-700 border-red-200';
+    if (status === 'excused') return 'bg-sky-50 text-sky-700 border-sky-200';
+    return 'bg-slate-50 text-slate-500 border-slate-200';
+  };
+
+  const shortStatus = (status: AttendanceStatus | null) => {
+    if (status === 'present') return 'Present';
+    if (status === 'late') return 'Late';
+    if (status === 'absent') return 'Absent';
+    if (status === 'excused') return 'Excused';
+    return '—';
+  };
+
   return (
     <div className="space-y-5">
-      {!attendanceSynced && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs px-4 py-3 rounded-xl">
-          Attendance is currently saved in this browser. Deploy the updated <strong>firestore.rules</strong> file to your Firebase project to enable multi-device cloud sync for attendance records.
-        </div>
-      )}
       {notice && (
         <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm px-4 py-3 rounded-lg">
           {notice}
@@ -199,13 +244,39 @@ export function AttendancePanel({
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="flex flex-wrap items-end gap-3">
             <div>
-              <label className="block text-xs text-slate-500 mb-1">Attendance Date</label>
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-[#F8FAFC]"
-              />
+              <label className="block text-xs text-slate-500 mb-1">
+                Attendance Date {selectedDayLabel ? `(${selectedDayLabel})` : ''}
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => setSelectedDate(e.target.value)}
+                  className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-[#F8FAFC]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(activeWeekend.saturday)}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border cursor-pointer transition-colors ${
+                    selectedDate === activeWeekend.saturday
+                      ? 'bg-[#0B1B4A] text-white border-[#0B1B4A]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Sat ({formatShortDate(activeWeekend.saturday)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(activeWeekend.sunday)}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border cursor-pointer transition-colors ${
+                    selectedDate === activeWeekend.sunday
+                      ? 'bg-[#0B1B4A] text-white border-[#0B1B4A]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Sun ({formatShortDate(activeWeekend.sunday)})
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-xs text-slate-500 mb-1">Class</label>
@@ -306,11 +377,18 @@ export function AttendancePanel({
 
       {/* Date-wise Roll Call Table */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-          <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-            Date-Wise Attendance ({visibleStudents.length} student{visibleStudents.length === 1 ? '' : 's'})
-          </h2>
-          <span className="font-mono text-xs text-slate-500 tabular-nums">{selectedDate}</span>
+        <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+              Date-Wise Attendance ({visibleStudents.length} student{visibleStudents.length === 1 ? '' : 's'})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Active weekend: <strong className="text-[#0B1B4A]">{activeWeekend.label}</strong> · Click WhatsApp to notify parents of Saturday &amp; Sunday attendance.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-slate-500 tabular-nums">
+            {selectedDate}{selectedDayLabel ? ` · ${selectedDayLabel}` : ''}
+          </span>
         </div>
         {visibleStudents.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
@@ -324,9 +402,11 @@ export function AttendancePanel({
                   <th className="px-5 py-3 font-medium">Reg. No.</th>
                   <th className="px-4 py-3 font-medium">Student &amp; School</th>
                   <th className="px-4 py-3 font-medium">Class</th>
+                  <th className="px-4 py-3 font-medium">Sat / Sun</th>
                   <th className="px-4 py-3 font-medium">Overall Rate</th>
                   <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 font-medium">Note</th>
+                  <th className="px-4 py-3 font-medium text-right">Parent Alert</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -334,10 +414,26 @@ export function AttendancePanel({
                   const dir = dirByUid.get(s.uid);
                   const rate = studentRate(s.uid);
                   const currentStatus = draftStatus[s.uid] || 'present';
+                  const regNo = extractRegisterNumberFromUser(s, dir) || '';
+                  const classLabel = allClasses.find((c) => c.id === s.classId)?.className || 'Class 4';
+                  const weekend = getStudentWeekendInfo(s.uid);
+                  const waMessage = buildWeekendAttendanceWhatsAppMessage({
+                    studentName: s.name,
+                    registerNumber: regNo || undefined,
+                    schoolName: dir?.schoolName || undefined,
+                    className: classLabel,
+                    saturdayDate: activeWeekend.saturday,
+                    sundayDate: activeWeekend.sunday,
+                    saturdayStatus: weekend.satStatus,
+                    sundayStatus: weekend.sunStatus,
+                    saturdayNote: weekend.satNote || undefined,
+                    sundayNote: weekend.sunNote || undefined,
+                  });
+                  const waHref = buildWhatsAppHref(waMessage, dir?.phone);
                   return (
                     <tr key={s.uid} className="hover:bg-slate-50">
                       <td className="px-5 py-3 font-mono text-xs font-bold text-[#0284C7] whitespace-nowrap">
-                        {extractRegisterNumberFromUser(s, dir) || '—'}
+                        {regNo || '—'}
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-[#0B1B4A]">{s.name}</div>
@@ -345,10 +441,22 @@ export function AttendancePanel({
                           {dir?.schoolName || dir?.username || s.email}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {allClasses.find((c) => c.id === s.classId)?.className || 'Class 4'}
+                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                        {classLabel}
                       </td>
-                      <td className="px-4 py-3 font-mono text-xs tabular-nums">
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex flex-col gap-1 text-[11px]">
+                          <span className={`inline-flex items-center justify-between gap-1.5 px-2 py-0.5 rounded border font-medium ${badgeTone(weekend.satStatus)}`}>
+                            <span>Sat</span>
+                            <span>{shortStatus(weekend.satStatus)}</span>
+                          </span>
+                          <span className={`inline-flex items-center justify-between gap-1.5 px-2 py-0.5 rounded border font-medium ${badgeTone(weekend.sunStatus)}`}>
+                            <span>Sun</span>
+                            <span>{shortStatus(weekend.sunStatus)}</span>
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs tabular-nums whitespace-nowrap">
                         {rate ? `${rate.pct}% (${rate.total})` : '—'}
                       </td>
                       <td className="px-4 py-3">
@@ -380,8 +488,20 @@ export function AttendancePanel({
                           }
                           placeholder="Optional note"
                           maxLength={200}
-                          className="w-full min-w-[140px] px-2.5 py-1 text-xs border border-slate-200 rounded-md bg-[#F8FAFC]"
+                          className="w-full min-w-[130px] px-2.5 py-1 text-xs border border-slate-200 rounded-md bg-[#F8FAFC]"
                         />
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <a
+                          href={waHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+                          title={`Send Sat & Sun attendance on WhatsApp${dir?.phone ? ` to ${dir.phone}` : ''}`}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          WhatsApp
+                        </a>
                       </td>
                     </tr>
                   );

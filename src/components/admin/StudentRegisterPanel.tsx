@@ -81,7 +81,6 @@ export function StudentRegisterPanel({
   classes,
   students,
   directory,
-  directorySynced,
   sessionPasswords,
   onUpdateSessionPasswords,
   onRefresh,
@@ -554,11 +553,6 @@ export function StudentRegisterPanel({
 
   return (
     <div className="space-y-6">
-      {!directorySynced && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs px-4 py-3 rounded-xl">
-          Student Register details (Register No. &amp; School Name) are saved in this browser. Deploy the updated <strong>firestore.rules</strong> file to your Firebase project to sync them across all devices.
-        </div>
-      )}
       {notice && (
         <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm px-4 py-3 rounded-lg">
           {notice}
@@ -1127,6 +1121,31 @@ export function StudentRegisterPanel({
                       )}
                     </td>
                     <td className="px-5 py-3 text-right whitespace-nowrap">
+                      {savedPass && (
+                        <a
+                          href={buildWhatsAppHref(
+                            buildCredentialsShareMessage({
+                              name: user.name,
+                              email: user.email,
+                              username: dir?.username || regNo || user.email,
+                              registerNumber: regNo,
+                              schoolName: dir?.schoolName,
+                              password: savedPass,
+                              className: getClassName(user.classId || dir?.classId),
+                              role: 'student',
+                              loginUrl: getStudentLoginUrl(),
+                            }),
+                            dir?.phone
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-emerald-600 text-white rounded-md hover:bg-emerald-700 mr-1.5"
+                          title={`Share ${user.name}'s latest password on WhatsApp`}
+                        >
+                          <MessageCircle className="w-3 h-3" />
+                          WhatsApp
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() =>

@@ -2065,4 +2065,43 @@ export function clearPendingPasswordReset(uid: string): void {
   }
 }
 
+const LOCAL_PENDING_SYNC_KEY = 'skillx_pending_password_sync';
 
+export function readPendingPasswordSync(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LOCAL_PENDING_SYNC_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+export function queuePasswordForAdminSync(uid: string, password: string): void {
+  const cleanUid = sanitizeDocId(uid);
+  const cleanPass = clampStr(password.trim(), 128);
+  if (!cleanUid || cleanPass.length < 6) return;
+  try {
+    const all = readPendingPasswordSync();
+    all[cleanUid] = cleanPass;
+    localStorage.setItem(LOCAL_PENDING_SYNC_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearPendingPasswordSync(uids?: string[]): void {
+  try {
+    if (!uids || uids.length === 0) {
+      localStorage.removeItem(LOCAL_PENDING_SYNC_KEY);
+      return;
+    }
+    const all = readPendingPasswordSync();
+    for (const u of uids) delete all[u];
+    localStorage.setItem(LOCAL_PENDING_SYNC_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage errors
+  }
+}

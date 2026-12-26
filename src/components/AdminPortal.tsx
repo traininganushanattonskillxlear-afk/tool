@@ -44,7 +44,9 @@ import {
   formatRegisterNumber,
   getNextRegisterSequence,
   logAuditEvent,
+  clearPendingPasswordSync,
   readLocalStudentPasswords,
+  readPendingPasswordSync,
   resolveRoleRequest,
   saveAnswerKey,
   saveAssignment,
@@ -80,6 +82,7 @@ import { LessonEditorModal } from './admin/LessonEditorModal.tsx';
 import { ShareCredentialsModal } from './admin/ShareCredentialsModal.tsx';
 import { StudentRegisterPanel } from './admin/StudentRegisterPanel.tsx';
 import { StudentSubmissionsModal } from './admin/StudentSubmissionsModal.tsx';
+import { ViewStudentRegisterPanel } from './admin/ViewStudentRegisterPanel.tsx';
 import {
   SyllabusUploadPanel,
   type SyllabusCommitResult,
@@ -92,6 +95,7 @@ export type AdminNavKey =
   | 'syllabus'
   | 'classes_subjects'
   | 'student_register'
+  | 'view_student_register'
   | 'attendance'
   | 'users_reports'
   | 'audit_logs';
@@ -193,14 +197,24 @@ export function AdminPortal({
 
   useEffect(() => {
     let active = true;
-    void fetchStudentPasswords().then(({ passwords }) => {
+    const syncAndFetch = async () => {
+      const pendingSync = readPendingPasswordSync();
+      const pendingKeys = Object.keys(pendingSync);
+      if (pendingKeys.length > 0) {
+        const { synced } = await saveStudentPasswordsBatch(pendingSync, actor.uid);
+        if (synced) {
+          clearPendingPasswordSync(pendingKeys);
+        }
+      }
+      const { passwords } = await fetchStudentPasswords();
       if (!active) return;
       setSessionPasswords((prev) => {
-        const merged = { ...prev, ...passwords };
+        const merged = { ...prev, ...passwords, ...pendingSync };
         writeLocalStudentPasswords(merged);
         return merged;
       });
-    });
+    };
+    void syncAndFetch();
     return () => {
       active = false;
     };
@@ -1122,6 +1136,22 @@ export function AdminPortal({
           sessionPasswords={sessionPasswords}
           onUpdateSessionPasswords={saveStudentPasswords}
           onRefresh={onRefreshAll}
+        />
+      )}
+
+      {/* VIEW STUDENT REGISTER (separate tab with all info & Present/Absent counts) */}
+      {activeNav === 'view_student_register' && (
+        <ViewStudentRegisterPanel
+          isAdmin={isAdmin}
+          classes={classes}
+          students={students}
+          directory={studentDirectory}
+          attendanceRecords={attendanceRecords}
+          sessionPasswords={sessionPasswords}
+          onUpdateSessionPasswords={saveStudentPasswords}
+          onRefresh={onRefreshAll}
+          onOpenAddRegister={() => onChangeNav('student_register')}
+          onOpenStudentDetail={(student) => setSelectedStudent(student)}
         />
       )}
 
