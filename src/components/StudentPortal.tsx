@@ -17,7 +17,7 @@ import {
   Search,
   UserCircle2,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   downloadAssignmentPdf,
   downloadLessonZip,
@@ -200,11 +200,25 @@ export function StudentPortal({
     }
   }, [profile.uid]);
 
+  const lastSyncedNavRef = useRef<string | null>(null);
   useEffect(() => {
-    if (activeNav === 'attendance' || activeNav === 'dashboard' || activeNav === 'progress') {
+    if (
+      activeNav === 'attendance' ||
+      activeNav === 'dashboard' ||
+      activeNav === 'progress'
+    ) {
       void refreshAttendanceNow();
     }
-  }, [activeNav, refreshAttendanceNow]);
+    if (
+      (activeNav === 'curriculum' ||
+        activeNav === 'assignments' ||
+        activeNav === 'progress') &&
+      lastSyncedNavRef.current !== activeNav
+    ) {
+      lastSyncedNavRef.current = activeNav;
+      onRefreshProgress();
+    }
+  }, [activeNav, refreshAttendanceNow, onRefreshProgress]);
 
   useEffect(() => {
     const onVisible = () => {
@@ -1559,15 +1573,22 @@ export function StudentPortal({
 
         return (
           <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">My Progress &amp; Performance</h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Automatically updated from your lessons, quizzes, assignments, and attendance.
+                </p>
+              </div>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-5">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500 mb-1">
-                  {studentOnly ? 'PPT Decks Viewed' : 'Completed Lessons'}
+                  {studentOnly ? 'Days Completed' : 'Completed Lessons'}
                 </div>
                 <div className="font-display text-3xl font-bold text-[#0B1B4A] tabular-nums">
-                  {studentOnly
-                    ? progressList.filter((p) => p.pptViewed).length
-                    : progressList.filter((p) => p.theoryCompleted).length}
+                  {completedInSubject}
+                  <span className="text-sm font-medium text-slate-400"> / {currentLessons.length}</span>
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -1630,7 +1651,25 @@ export function StudentPortal({
                             </td>
                             <td className="px-6 py-3 text-xs">{p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}</td>
                             <td className="px-6 py-3 text-xs font-medium text-slate-700 capitalize">
-                              {(p?.status || 'not_started').replace('_', ' ')}
+                              {(() => {
+                                if (!p) return 'not started';
+                                if (
+                                  p.status === 'completed' ||
+                                  (p.assignmentSubmitted &&
+                                    (p.pptViewed || p.theoryCompleted || typeof p.score === 'number'))
+                                ) {
+                                  return 'completed';
+                                }
+                                if (
+                                  p.pptViewed ||
+                                  p.theoryCompleted ||
+                                  p.assignmentSubmitted ||
+                                  typeof p.score === 'number'
+                                ) {
+                                  return 'in progress';
+                                }
+                                return 'not started';
+                              })()}
                             </td>
                           </tr>
                         );

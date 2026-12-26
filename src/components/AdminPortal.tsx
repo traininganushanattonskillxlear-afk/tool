@@ -75,6 +75,8 @@ import type {
   UserProfile,
   UserRole,
 } from '../types/curriculum.ts';
+import { AdminCertificatePanel } from './admin/AdminCertificatePanel.tsx';
+import { AdminCourseOverviewPanel } from './admin/AdminCourseOverviewPanel.tsx';
 import { AttendancePanel } from './admin/AttendancePanel.tsx';
 import { BulkRegisterStudentsModal } from './admin/BulkRegisterStudentsModal.tsx';
 import { ChangePasswordModal } from './admin/ChangePasswordModal.tsx';
@@ -91,12 +93,14 @@ import { LessonViewer, type LessonViewerTab } from './LessonViewer.tsx';
 
 export type AdminNavKey =
   | 'overview'
+  | 'course_overview'
   | 'daily_content'
   | 'syllabus'
   | 'classes_subjects'
   | 'student_register'
   | 'view_student_register'
   | 'attendance'
+  | 'certificate'
   | 'users_reports'
   | 'audit_logs';
 
@@ -169,6 +173,7 @@ export function AdminPortal({
   const [userClassFilter, setUserClassFilter] = useState<string>('all');
   const [userSearch, setUserSearch] = useState('');
   const [selectedStudent, setSelectedStudent] = useState<UserProfile | null>(null);
+  const [selectedStudentTab, setSelectedStudentTab] = useState<'report' | 'certificate'>('report');
   const [showBulkRegister, setShowBulkRegister] = useState(false);
   const [shareTargetUser, setShareTargetUser] = useState<UserProfile | null>(null);
   const [passwordTargetUser, setPasswordTargetUser] = useState<UserProfile | null>(null);
@@ -193,6 +198,15 @@ export function AdminPortal({
     if (Object.keys(studentPatch).length > 0) {
       void saveStudentPasswordsBatch(studentPatch, actor.uid);
     }
+  };
+  const removeStudentPassword = (uid: string) => {
+    setSessionPasswords((prev) => {
+      if (!(uid in prev)) return prev;
+      const next = { ...prev };
+      delete next[uid];
+      writeLocalStudentPasswords(next);
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -734,6 +748,21 @@ export function AdminPortal({
         </div>
       )}
 
+      {/* COURSE OVERVIEW (Admin Panel) */}
+      {activeNav === 'course_overview' && (
+        <AdminCourseOverviewPanel
+          classes={classes}
+          subjects={subjects}
+          chapters={chapters}
+          lessons={lessons}
+          onPreviewLesson={(lessonId) => {
+            setPreviewLessonTab('all');
+            setPreviewLessonId(lessonId);
+            onChangeNav('daily_content');
+          }}
+        />
+      )}
+
       {/* DAILY CONTENT MATRIX */}
       {activeNav === 'daily_content' && previewLesson && (
         <LessonViewer
@@ -1135,6 +1164,7 @@ export function AdminPortal({
           directorySynced={studentDirectorySynced}
           sessionPasswords={sessionPasswords}
           onUpdateSessionPasswords={saveStudentPasswords}
+          onRemoveSessionPassword={removeStudentPassword}
           onRefresh={onRefreshAll}
         />
       )}
@@ -1151,7 +1181,16 @@ export function AdminPortal({
           onUpdateSessionPasswords={saveStudentPasswords}
           onRefresh={onRefreshAll}
           onOpenAddRegister={() => onChangeNav('student_register')}
-          onOpenStudentDetail={(student) => setSelectedStudent(student)}
+          onOpenStudentDetail={(student) => {
+            setSelectedStudentTab('report');
+            setSelectedStudent(student);
+          }}
+          onOpenStudentCertificate={(student) => {
+            setSelectedStudentTab('certificate');
+            setSelectedStudent(student);
+          }}
+          allProgress={allProgress}
+          lessons={lessons}
         />
       )}
 
@@ -1165,6 +1204,15 @@ export function AdminPortal({
           attendanceRecords={attendanceRecords}
           attendanceSynced={attendanceSynced}
           onRefresh={onRefreshAll}
+        />
+      )}
+
+      {/* CERTIFICATE BUILDER (Admin Panel only) */}
+      {activeNav === 'certificate' && (
+        <AdminCertificatePanel
+          students={students}
+          directory={studentDirectory}
+          classes={classes}
         />
       )}
 
@@ -1286,7 +1334,7 @@ export function AdminPortal({
                     <tr>
                       <th className="px-5 py-3 font-medium">Name</th>
                       <th className="px-4 py-3 font-medium">Class</th>
-                      <th className="px-3 py-3 font-medium">Theory</th>
+                      <th className="px-3 py-3 font-medium">Completed / PPT</th>
                       <th className="px-3 py-3 font-medium">Quiz Avg</th>
                       <th className="px-3 py-3 font-medium">Assignments</th>
                       <th className="px-3 py-3 font-medium">Attendance</th>
@@ -1297,7 +1345,13 @@ export function AdminPortal({
                   <tbody className="divide-y divide-slate-100">
                     {filteredUsers.map((u) => {
                       const prog = allProgress.filter((p) => p.studentId === u.uid);
-                      const done = prog.filter((p) => p.theoryCompleted).length;
+                      const done = prog.filter(
+                        (p) =>
+                          p.status === 'completed' ||
+                          p.theoryCompleted ||
+                          Boolean(p.assignmentSubmitted && (p.pptViewed || typeof p.score === 'number'))
+                      ).length;
+                      const pptViewed = prog.filter((p) => p.pptViewed).length;
                       const submitted = prog.filter((p) => p.assignmentSubmitted).length;
                       const scores = prog.map((p) => p.score).filter((s): s is number => typeof s === 'number');
                       const quizAvg = scores.length
@@ -1345,7 +1399,10 @@ export function AdminPortal({
                               allClasses.find((c) => c.id === u.classId)?.className || '—'
                             )}
                           </td>
-                          <td className="px-3 py-3 font-mono text-xs tabular-nums">{done}</td>
+                          <td className="px-3 py-3 font-mono text-xs tabular-nums">
+                            {done}
+                            <span className="text-slate-400"> / {pptViewed} PPT</span>
+                          </td>
                           <td className="px-3 py-3 font-mono text-xs text-[#0284C7] font-semibold tabular-nums">{quizAvg}</td>
                           <td className="px-3 py-3 font-mono text-xs text-emerald-700 font-semibold tabular-nums">{submitted}</td>
                           <td className="px-3 py-3 font-mono text-xs tabular-nums">{attPct}</td>
@@ -1463,11 +1520,16 @@ export function AdminPortal({
       {selectedStudent && (
         <StudentSubmissionsModal
           student={selectedStudent}
+          directoryEntry={dirByUid.get(selectedStudent.uid)}
           classes={classes}
           lessons={lessons}
           progressRecords={allProgress.filter((p) => p.studentId === selectedStudent.uid)}
           attendanceRecords={attendanceRecords.filter((r) => r.studentId === selectedStudent.uid)}
-          onClose={() => setSelectedStudent(null)}
+          initialTab={selectedStudentTab}
+          onClose={() => {
+            setSelectedStudent(null);
+            setSelectedStudentTab('report');
+          }}
         />
       )}
 

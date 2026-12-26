@@ -9,6 +9,7 @@ import {
   Loader2,
   Mail,
   MessageCircle,
+  Pencil,
   Plus,
   RefreshCw,
   Share2,
@@ -30,6 +31,7 @@ import {
 } from '../../lib/adminUserProvisioning.ts';
 import {
   collectUsedRegisterNumbers,
+  deleteStudentRecord,
   extractRegisterNumberFromUser,
   extractRegisterSequence,
   formatRegisterNumber,
@@ -46,6 +48,7 @@ import type {
   UserProfile,
 } from '../../types/curriculum.ts';
 import { ChangePasswordModal } from './ChangePasswordModal.tsx';
+import { EditStudentModal } from './EditStudentModal.tsx';
 import { ShareCredentialsModal } from './ShareCredentialsModal.tsx';
 
 interface RegisterRow {
@@ -68,6 +71,7 @@ interface StudentRegisterPanelProps {
   directorySynced: boolean;
   sessionPasswords: Record<string, string>;
   onUpdateSessionPasswords: (patch: Record<string, string>) => void;
+  onRemoveSessionPassword?: (uid: string) => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -83,11 +87,23 @@ export function StudentRegisterPanel({
   directory,
   sessionPasswords,
   onUpdateSessionPasswords,
+  onRemoveSessionPassword,
   onRefresh,
 }: StudentRegisterPanelProps) {
   const allClasses = useMemo(() => mergeClassesWithDefaults(classes), [classes]);
   const defaultClass = allClasses[0]?.id || 'class_4';
   const [localCreatedEntries, setLocalCreatedEntries] = useState<StudentDirectoryEntry[]>([]);
+  const [editTarget, setEditTarget] = useState<{
+    user: UserProfile;
+    dir?: StudentDirectoryEntry;
+    regNo: string;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    user: UserProfile;
+    dir?: StudentDirectoryEntry;
+    regNo: string;
+  } | null>(null);
+  const [deletingUid, setDeletingUid] = useState<string | null>(null);
 
   const effectiveDirectory = useMemo(() => {
     const map = new Map<string, StudentDirectoryEntry>();
@@ -1167,26 +1183,47 @@ export function StudentRegisterPanel({
                         <Share2 className="w-3 h-3" />
                         Share
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditTarget({ user, dir, regNo: regNo || '' })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 text-[#0B1B4A] bg-white rounded-md hover:bg-slate-50 mr-1.5 cursor-pointer"
+                        title={`Edit ${user.name}'s details`}
+                      >
+                        <Pencil className="w-3 h-3 text-[#0284C7]" />
+                        Edit
+                      </button>
                       {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPasswordTarget({
-                              uid: user.uid,
-                              name: user.name,
-                              email: user.email,
-                              registerNumber: regNo,
-                              schoolName: dir?.schoolName,
-                              classNameLabel: getClassName(user.classId || dir?.classId),
-                              phone: dir?.phone,
-                              username: dir?.username || regNo,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 text-[#0B1B4A] bg-white rounded-md hover:bg-slate-50 cursor-pointer"
-                        >
-                          <KeyRound className="w-3 h-3 text-[#F15A29]" />
-                          Password
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPasswordTarget({
+                                uid: user.uid,
+                                name: user.name,
+                                email: user.email,
+                                registerNumber: regNo,
+                                schoolName: dir?.schoolName,
+                                classNameLabel: getClassName(user.classId || dir?.classId),
+                                phone: dir?.phone,
+                                username: dir?.username || regNo,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 text-[#0B1B4A] bg-white rounded-md hover:bg-slate-50 mr-1.5 cursor-pointer"
+                          >
+                            <KeyRound className="w-3 h-3 text-[#F15A29]" />
+                            Password
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget({ user, dir, regNo: regNo || '' })}
+                            disabled={deletingUid === user.uid}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-red-200 text-red-700 bg-red-50 rounded-md hover:bg-red-100 cursor-pointer disabled:opacity-50"
+                            title={`Delete ${user.name}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        </>
                       )}
                     </td>
                   </tr>
@@ -1275,6 +1312,129 @@ export function StudentRegisterPanel({
             onUpdateSessionPasswords({ [passwordTarget.uid]: nextPass });
           }}
         />
+      )}
+
+      {editTarget && (
+        <EditStudentModal
+          user={editTarget.user}
+          directoryEntry={editTarget.dir}
+          registerNumber={editTarget.regNo}
+          classes={allClasses}
+          actorUid={actor.uid}
+          isAdmin={isAdmin}
+          onSaved={async (savedEntry) => {
+            setLocalCreatedEntries((prev) => {
+              const map = new Map<string, StudentDirectoryEntry>();
+              for (const e of prev) map.set(e.uid, e);
+              map.set(savedEntry.uid, savedEntry);
+              return Array.from(map.values());
+            });
+            await logAuditEvent({
+              actorId: actor.uid,
+              actorName: actor.name,
+              action: 'student_updated',
+              targetType: 'user',
+              targetId: savedEntry.uid,
+              summary: `Updated student ${savedEntry.name} (${savedEntry.registerNumber})`,
+            }).catch(() => undefined);
+            setNotice(`Updated student details for ${savedEntry.name} (${savedEntry.registerNumber}).`);
+            setErrorMsg(null);
+            await onRefresh();
+          }}
+          onClose={() => setEditTarget(null)}
+        />
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 bg-red-600 text-white flex items-center gap-2.5">
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <h3 className="font-display text-base font-bold">Delete Student</h3>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-sm text-slate-700">
+                Are you sure you want to delete{' '}
+                <strong className="text-[#0B1B4A]">{deleteTarget.user.name}</strong>
+                {deleteTarget.regNo ? (
+                  <>
+                    {' '}
+                    (<span className="font-mono font-semibold text-[#0284C7]">{deleteTarget.regNo}</span>)
+                  </>
+                ) : null}
+                ?
+              </p>
+              <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl px-4 py-3 text-xs space-y-1">
+                <div>
+                  <span className="text-slate-500">Class: </span>
+                  <span className="font-medium text-[#0B1B4A]">
+                    {getClassName(deleteTarget.user.classId || deleteTarget.dir?.classId)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Login Email: </span>
+                  <span className="font-mono text-slate-700">{deleteTarget.user.email}</span>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                This removes the student from the Student Register, directory, and Admin Panel. If you ever want to reuse the exact same login email, also delete it in Firebase Console → Authentication → Users.
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  disabled={Boolean(deletingUid)}
+                  className="px-4 py-2 text-xs font-medium border border-slate-200 text-slate-700 bg-white rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(deletingUid)}
+                  onClick={async () => {
+                    const target = deleteTarget;
+                    setDeletingUid(target.user.uid);
+                    setErrorMsg(null);
+                    try {
+                      await deleteStudentRecord(target.user.uid);
+                      setLocalCreatedEntries((prev) =>
+                        prev.filter((item) => item.uid !== target.user.uid)
+                      );
+                      onRemoveSessionPassword?.(target.user.uid);
+                      await logAuditEvent({
+                        actorId: actor.uid,
+                        actorName: actor.name,
+                        action: 'student_deleted',
+                        targetType: 'user',
+                        targetId: target.user.uid,
+                        summary: `Deleted student ${target.user.name} (${target.regNo || target.user.email})`,
+                      }).catch(() => undefined);
+                      setDeleteTarget(null);
+                      setNotice(
+                        `Deleted ${target.user.name}${target.regNo ? ` (${target.regNo})` : ''} from Student Register.`
+                      );
+                      await onRefresh();
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error ? err.message : 'Could not delete student right now.'
+                      );
+                    } finally {
+                      setDeletingUid(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 cursor-pointer disabled:opacity-50"
+                >
+                  {deletingUid ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  {deletingUid ? 'Deleting...' : 'Delete Student'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

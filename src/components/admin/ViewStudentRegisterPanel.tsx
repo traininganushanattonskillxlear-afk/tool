@@ -1,4 +1,5 @@
 import {
+  Award,
   Download,
   Eye,
   EyeOff,
@@ -27,7 +28,9 @@ import type {
   AttendanceRecord,
   AttendanceStatus,
   ClassLevel,
+  Lesson,
   StudentDirectoryEntry,
+  StudentProgress,
   UserProfile,
 } from '../../types/curriculum.ts';
 import { ChangePasswordModal } from './ChangePasswordModal.tsx';
@@ -39,11 +42,14 @@ interface ViewStudentRegisterPanelProps {
   students: UserProfile[];
   directory: StudentDirectoryEntry[];
   attendanceRecords: AttendanceRecord[];
+  allProgress?: StudentProgress[];
+  lessons?: Lesson[];
   sessionPasswords: Record<string, string>;
   onUpdateSessionPasswords: (patch: Record<string, string>) => void;
   onRefresh: () => Promise<void>;
   onOpenAddRegister: () => void;
   onOpenStudentDetail: (student: UserProfile) => void;
+  onOpenStudentCertificate?: (student: UserProfile) => void;
 }
 
 function escapeCsvCell(val: unknown): string {
@@ -56,11 +62,14 @@ export function ViewStudentRegisterPanel({
   students,
   directory,
   attendanceRecords,
+  allProgress = [],
+  lessons = [],
   sessionPasswords,
   onUpdateSessionPasswords,
   onRefresh,
   onOpenAddRegister,
   onOpenStudentDetail,
+  onOpenStudentCertificate,
 }: ViewStudentRegisterPanelProps) {
   const allClasses = useMemo(() => mergeClassesWithDefaults(classes), [classes]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -496,6 +505,28 @@ export function ViewStudentRegisterPanel({
                 rows.map(({ user, dir, regNo, stats }) => {
                   const classLabel = getClassName(user.classId || dir?.classId);
                   const savedPass = sessionPasswords[user.uid];
+                  const studentProg = allProgress.filter((p) => p.studentId === user.uid);
+                  const classPublishedCount = lessons.filter(
+                    (l) =>
+                      l.status === 'published' &&
+                      l.classId === (user.classId || dir?.classId || 'class_4')
+                  ).length;
+                  const daysDone = studentProg.filter(
+                    (p) =>
+                      p.status === 'completed' ||
+                      Boolean(
+                        p.assignmentSubmitted &&
+                          (p.pptViewed || p.theoryCompleted || typeof p.score === 'number')
+                      )
+                  ).length;
+                  const tasksDone = studentProg.filter((p) => p.assignmentSubmitted).length;
+                  const quizScores = studentProg
+                    .map((p) => p.score)
+                    .filter((s): s is number => typeof s === 'number' && Number.isFinite(s));
+                  const quizAvg =
+                    quizScores.length > 0
+                      ? `${Math.round(quizScores.reduce((a, b) => a + b, 0) / quizScores.length)}%`
+                      : null;
                   const attendanceWaMsg = buildWeekendAttendanceWhatsAppMessage({
                     studentName: user.name,
                     registerNumber: regNo || undefined,
@@ -536,13 +567,18 @@ export function ViewStudentRegisterPanel({
                           {user.name}
                         </button>
                         <div className="text-[11px] text-slate-500 break-all">{user.email}</div>
-                        <div className="text-[11px] mt-0.5">
+                        <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span
                             className={`font-medium capitalize ${
                               user.status === 'active' ? 'text-emerald-700' : 'text-red-600'
                             }`}
                           >
                             {user.status}
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-600 tabular-nums">
+                            {daysDone}/{classPublishedCount} days · {tasksDone} tasks
+                            {quizAvg ? ` · ${quizAvg} quiz` : ''}
                           </span>
                         </div>
                       </td>
@@ -617,6 +653,17 @@ export function ViewStudentRegisterPanel({
                             <Eye className="w-3 h-3" />
                             View
                           </button>
+                          {onOpenStudentCertificate && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenStudentCertificate(user)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-amber-300 bg-amber-50 text-amber-900 rounded-md hover:bg-amber-100 cursor-pointer"
+                              title={`Open ${user.name}'s certificate`}
+                            >
+                              <Award className="w-3 h-3" />
+                              Cert
+                            </button>
+                          )}
                           <a
                             href={buildWhatsAppHref(attendanceWaMsg, dir?.phone)}
                             target="_blank"

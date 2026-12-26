@@ -1,4 +1,5 @@
 import {
+  Award,
   BookOpen,
   CalendarCheck2,
   CalendarDays,
@@ -133,10 +134,21 @@ function WorkspaceApp() {
         const saved = JSON.parse(raw) as Partial<{
           mode: 'student' | 'admin';
           adminNav: AdminNavKey;
-          studentNav: StudentNavKey;
+          studentNav: string;
         }>;
         if (saved.adminNav) setAdminNav(saved.adminNav);
-        if (saved.studentNav) setStudentNav(saved.studentNav);
+        if (saved.studentNav === 'certificate') {
+          if (isStaff) {
+            setStudentNav('dashboard');
+            setAdminNav('certificate');
+            setMode('admin');
+            setNavRestoredKey(navKey);
+            return;
+          }
+          setStudentNav('dashboard');
+        } else if (saved.studentNav) {
+          setStudentNav(saved.studentNav as StudentNavKey);
+        }
         if (saved.mode === 'admin' && isStaff) {
           setMode('admin');
           setNavRestoredKey(navKey);
@@ -313,12 +325,14 @@ function WorkspaceApp() {
 
   const adminMenu: Array<{ key: AdminNavKey; label: string; icon: typeof LayoutDashboard }> = [
     { key: 'overview', label: 'Dashboard', icon: LayoutDashboard },
+    { key: 'course_overview', label: 'Course Overview', icon: Layers },
     { key: 'daily_content', label: 'Day-Wise Content', icon: CalendarDays },
     { key: 'syllabus', label: 'Syllabus Upload', icon: FileUp },
     { key: 'classes_subjects', label: 'Classes & Subjects', icon: GraduationCap },
     { key: 'student_register', label: 'Student Register', icon: UserPlus },
     { key: 'view_student_register', label: 'View Student Register', icon: ClipboardList },
     { key: 'attendance', label: 'Attendance', icon: CalendarCheck2 },
+    { key: 'certificate', label: 'Certificate', icon: Award },
     { key: 'users_reports', label: 'Users & Reports', icon: Users },
     ...(isAdmin ? [{ key: 'audit_logs' as AdminNavKey, label: 'Audit Logs', icon: Shield }] : []),
   ];

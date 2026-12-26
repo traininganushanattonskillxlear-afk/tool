@@ -1310,10 +1310,12 @@ export async function upsertStudentProgress(params: {
   const nextPpt = params.patch.pptViewed ?? params.existing?.pptViewed ?? false;
   const nextAssign = params.patch.assignmentSubmitted ?? params.existing?.assignmentSubmitted ?? false;
   const nextBookmark = params.patch.bookmarked ?? params.existing?.bookmarked ?? false;
+  const nextScore = params.patch.score ?? params.existing?.score;
+  const hasQuiz = typeof nextScore === 'number' && Number.isFinite(nextScore);
   const nextStatus: StudentProgress['status'] =
-    nextTheory && nextAssign
+    nextAssign && (nextTheory || nextPpt || hasQuiz)
       ? 'completed'
-      : nextTheory || nextPpt || nextAssign
+      : nextTheory || nextPpt || nextAssign || hasQuiz
         ? 'in_progress'
         : 'not_started';
 
@@ -2105,3 +2107,59 @@ export function clearPendingPasswordSync(uids?: string[]): void {
     // ignore storage errors
   }
 }
+
+export async function deleteStudentRecord(
+  uid: string
+): Promise<{ deletedUser: boolean; deletedDirectory: boolean; deletedCredentials: boolean }> {
+  const cleanUid = sanitizeDocId(uid);
+  if (!cleanUid) {
+    return { deletedUser: false, deletedDirectory: false, deletedCredentials: false };
+  }
+
+  // Always clear local caches first so UI updates consistently
+  try {
+    const remainingDir = readLocalStudentDirectory().filter((item) => item.uid !== cleanUid);
+    writeLocalStudentDirectory(remainingDir);
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const localPasswords = readLocalStudentPasswords();
+    if (cleanUid in localPasswords) {
+      delete localPasswords[cleanUid];
+      writeLocalStudentPasswords(localPasswords);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  clearPendingPasswordReset(cleanUid);
+  clearPendingPasswordSync([cleanUid]);
+
+  let deletedUser = false;
+  let deletedDirectory = false;
+  let deletedCredentials = false;
+
+  try {
+    await deleteDoc(doc(db, 'users', cleanUid));
+    deletedUser = true;
+  } catch (err) {
+    console.warn('[deleteStudentRecord] Could not delete users doc:', err);
+  }
+
+  try {
+    await deleteDoc(doc(db, 'student_directory', cleanUid));
+    deletedDirectory = true;
+  } catch (err) {
+    console.warn('[deleteStudentRecord] Could not delete student_directory doc:', err);
+  }
+
+  try {
+    await deleteDoc(doc(db, 'student_credentials', cleanUid));
+    deletedCredentials = true;
+  } catch (err) {
+    console.warn('[deleteStudentRecord] Could not delete student_credentials doc:', err);
+  }
+
+  return { deletedUser, deletedDirectory, deletedCredentials };
+}
+
