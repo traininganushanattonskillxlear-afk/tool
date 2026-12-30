@@ -6,13 +6,101 @@ let cachedAudioKey = '';
 let cachedAudioClient: GoogleGenAI | null = null;
 
 function resolveGeminiApiKey(): string {
-  const key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  let key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  // Strip accidental surrounding quotes or pasted "GEMINI_API_KEY=" prefix
+  key = key.replace(/^GEMINI_API_KEY\s*=\s*/i, '').trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1).trim();
+  }
   if (!key) {
     throw new Error(
       'GEMINI_API_KEY_MISSING: Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets (or your Vercel Project Settings > Environment Variables) and redeploy.'
     );
   }
   return key;
+}
+
+export function extractGeminiErrorDetails(
+  err: unknown,
+  fallbackMessage: string
+): { status: number; message: string; isInvalidKey: boolean; isMissingKey: boolean; isQuota: boolean } {
+  const rawMessage = err instanceof Error ? err.message : fallbackMessage;
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    statusCode?: number;
+    status?: number;
+    body?: string;
+  };
+  let parsedMessage = '';
+  let reason = '';
+  if (typeof errObj.body === 'string' && errObj.body.trim()) {
+    try {
+      const parsed = JSON.parse(errObj.body);
+      const first = Array.isArray(parsed) ? parsed[0] : parsed;
+      const inner = first?.error || first;
+      if (typeof inner?.message === 'string') parsedMessage = inner.message;
+      if (Array.isArray(inner?.details)) {
+        const info = inner.details.find((d: { reason?: string }) => typeof d?.reason === 'string');
+        if (info?.reason) reason = info.reason;
+      }
+      if (!reason && typeof inner?.status === 'string') reason = inner.status;
+    } catch {
+      parsedMessage = errObj.body.slice(0, 300);
+    }
+  }
+
+  const combined = `${rawMessage} ${parsedMessage} ${reason}`;
+  const isMissingKey =
+    combined.includes('GEMINI_API_KEY_MISSING') ||
+    combined.includes('Could not load the default credentials');
+  const isInvalidKey =
+    reason === 'API_KEY_INVALID' ||
+    combined.includes('API_KEY_INVALID') ||
+    combined.includes('API key not valid') ||
+    combined.includes('PERMISSION_DENIED');
+  const isQuota =
+    errObj.statusCode === 429 ||
+    errObj.status === 429 ||
+    combined.includes('RESOURCE_EXHAUSTED') ||
+    combined.includes('quota');
+
+  if (isMissingKey) {
+    return {
+      status: 401,
+      message:
+        'Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets (or Vercel Project Settings > Environment Variables) and redeploy.',
+      isInvalidKey: false,
+      isMissingKey: true,
+      isQuota: false,
+    };
+  }
+  if (isInvalidKey) {
+    return {
+      status: 401,
+      message:
+        'Your GEMINI_API_KEY was rejected as invalid. Copy a fresh key from https://aistudio.google.com/apikey, paste only the key value (no quotes or spaces) into Vercel Settings > Environment Variables, and redeploy.',
+      isInvalidKey: true,
+      isMissingKey: false,
+      isQuota: false,
+    };
+  }
+  if (isQuota) {
+    return {
+      status: 429,
+      message: 'AI quota limit reached. Please wait a moment and try again.',
+      isInvalidKey: false,
+      isMissingKey: false,
+      isQuota: true,
+    };
+  }
+
+  const status =
+    typeof errObj.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode < 600
+      ? errObj.statusCode
+      : typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status < 600
+        ? errObj.status
+        : 500;
+  const cleanMessage = parsedMessage || (rawMessage.includes('httpMeta') ? fallbackMessage : rawMessage) || fallbackMessage;
+  return { status, message: cleanMessage, isInvalidKey: false, isMissingKey: false, isQuota: false };
 }
 
 export function getGeminiClient(): GoogleGenAI {

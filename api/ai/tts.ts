@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { synthesizeSpeechWithAI } from '../../server/gemini.ts';
+import { extractGeminiErrorDetails, synthesizeSpeechWithAI } from '../../server/gemini.ts';
 
 interface VercelReqLike {
   method?: string;
@@ -45,26 +45,10 @@ export default async function handler(req: VercelReqLike, res: VercelResLike) {
     const result = await synthesizeSpeechWithAI(parsed.data);
     res.status(200).json(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to synthesize voiceover audio.';
-    if (
-      message.includes('GEMINI_API_KEY_MISSING') ||
-      message.includes('Could not load the default credentials') ||
-      message.includes('API_KEY_INVALID') ||
-      message.includes('PERMISSION_DENIED')
-    ) {
-      res.status(401).json({
-        error:
-          'Gemini API key is missing or invalid on Vercel. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables and redeploy.',
-      });
-      return;
+    const info = extractGeminiErrorDetails(err, 'Failed to synthesize voiceover audio.');
+    if (!info.isMissingKey && !info.isInvalidKey && !info.isQuota) {
+      console.error('[Vercel API Error] tts:', err);
     }
-    if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-      res.status(429).json({
-        error: 'Voiceover quota limit reached. Please retry in a few moments.',
-      });
-      return;
-    }
-    console.error('[Vercel API Error] tts:', err);
-    res.status(500).json({ error: message || 'Failed to synthesize voiceover audio.' });
+    res.status(info.status).json({ error: info.message });
   }
 }
