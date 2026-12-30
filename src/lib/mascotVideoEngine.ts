@@ -1,5 +1,6 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { Lesson, MascotPose, MascotSpeaker, VideoScene } from '../types/curriculum.ts';
+import { detectTopicArtTheme, drawAnimatedTopicStage } from './mascotSceneArt.ts';
 
 export const CLASSROOM_BG_SRC = '/assets/aistudio/Colorful_Sunlit_Classroom_Scene_e6f5400a.png';
 
@@ -435,10 +436,11 @@ export function buildAnimatedStoryboard(lesson: Lesson, scenes?: VideoScene[]): 
       });
     }
   } else {
-    // Dynamic fallback storyboard built directly from the lesson's exact Topic & Sub-topics
+    // Dynamic YouTube Animated Storytelling fallback built directly from the lesson's exact hook, story, examples, topic & sub-topics
     const introLine = ensureCompleteSentence(
-      lesson.hook ||
-        `Hello Anaya! Today in Day ${lesson.dayNumber}, we will learn ${topicTitle} step by step`
+      lesson.hook
+        ? `Hey friends! Welcome to our story! ${lesson.hook}`
+        : `Hey friends! One bright morning, Anaya discovered a fun mystery all about ${topicTitle}`
     );
     draft.push({
       kind: 'intro',
@@ -446,62 +448,89 @@ export function buildAnimatedStoryboard(lesson: Lesson, scenes?: VideoScene[]): 
       revealOffsetSec: 99,
       speaker: 'Chiku',
       pose: 'wave',
-      stage: `Day ${lesson.dayNumber} · Topic Intro`,
+      stage: `Story Opening · Day ${lesson.dayNumber}`,
       onScreenText: introLine,
       line: introLine,
     });
 
-    const replyLine = `Yes Teacher! I am ready to understand ${topicTitle} and all its sub-topics clearly.`;
+    const wonderLine = ensureCompleteSentence(
+      lesson.thinkingQuestion
+        ? `Whoa, Chiku! ${lesson.thinkingQuestion}`
+        : `Whoa, Chiku! How does ${topicTitle} actually work in our everyday life?`
+    );
     draft.push({
       kind: 'student_reply',
-      durationSec: estimateBeatDurationSec(replyLine, false),
+      durationSec: estimateBeatDurationSec(wonderLine, false),
       revealOffsetSec: 99,
       speaker: 'Anaya',
       pose: 'point',
-      stage: 'Student Response',
-      onScreenText: replyLine,
-      line: replyLine,
+      stage: 'Anaya Wonders',
+      onScreenText: wonderLine,
+      line: wonderLine,
     });
 
-    // Dedicated scene for main concept + every sub-topic
-    const mainExplain = ensureCompleteSentence(
-      lesson.simplerExplanation ||
+    const storyLine = ensureCompleteSentence(
+      lesson.story ||
+        lesson.simplerExplanation ||
         lesson.definition ||
-        lesson.learningObjective ||
-        `${topicTitle} helps us solve real-life problems in a smart and organized way`
+        `That is when Chiku smiled and began the story of ${topicTitle}, which helps smart tools solve real-world problems`
     );
     draft.push({
       kind: 'explain',
-      durationSec: estimateBeatDurationSec(mainExplain, false),
+      durationSec: estimateBeatDurationSec(storyLine, false),
       revealOffsetSec: 99,
       speaker: 'Chiku',
       pose: 'demo',
-      stage: `Topic: ${topicTitle}`,
-      onScreenText: mainExplain,
-      line: mainExplain,
+      stage: `The Story: ${topicTitle}`,
+      onScreenText: storyLine,
+      line: storyLine,
     });
 
     subtopics.forEach((st, idx) => {
       const matchFeature = lesson.keyFeatures?.[idx];
-      const line = ensureCompleteSentence(
-        matchFeature?.description ||
+      const matchExample = lesson.examples?.[idx];
+      const storyLead =
+        idx === 0
+          ? `First in our adventure, they explored ${st}.`
+          : idx === 1
+            ? `Next, Chiku pointed to ${st}.`
+            : `Then, Anaya spotted ${st} in action!`;
+      const detail = matchExample?.description
+        ? `${matchExample.title} shows this clearly because ${matchExample.description}`
+        : matchFeature?.description ||
           lesson.recap?.[idx] ||
-          `Sub-topic ${idx + 1} is ${st}, which builds our understanding of ${topicTitle}`
-      );
+          `It plays a super important part in making ${topicTitle} come alive`;
+      const line = ensureCompleteSentence(`${storyLead} ${detail}`);
       draft.push({
         kind: 'explain',
         durationSec: estimateBeatDurationSec(line, false),
         revealOffsetSec: 99,
         speaker: 'Chiku',
         pose: 'show',
-        stage: `Sub-topic ${idx + 1}: ${st}`,
+        stage: `Story Chapter ${idx + 1}: ${st}`,
         onScreenText: line,
         line,
       });
+
+      if (idx === 0 && matchExample?.title) {
+        const reactLine = ensureCompleteSentence(
+          `Oh, I get it now! That is just like ${matchExample.title} that we see every day`
+        );
+        draft.push({
+          kind: 'student_reply',
+          durationSec: estimateBeatDurationSec(reactLine, false),
+          revealOffsetSec: 99,
+          speaker: 'Anaya',
+          pose: 'point',
+          stage: 'Anaya Connects the Clues',
+          onScreenText: reactLine,
+          line: reactLine,
+        });
+      }
     });
 
     const fb = pickTopicFillBlank(lesson);
-    const fbPrompt = `Fill in the blank: ${fb.sentence.replace(/_{3,}/g, 'blank')}`;
+    const fbPrompt = `Pause the story and guess! Fill in the blank: ${fb.sentence.replace(/_{3,}/g, 'blank')}`;
     const fbDur = estimateBeatDurationSec(fbPrompt, true);
     draft.push({
       kind: 'fill_blank',
@@ -510,7 +539,7 @@ export function buildAnimatedStoryboard(lesson: Lesson, scenes?: VideoScene[]): 
       speaker: 'Chiku',
       revealSpeaker: 'Anaya',
       pose: 'show',
-      stage: 'Fill in the Blanks',
+      stage: 'Pause & Guess · Blanks',
       onScreenText: fb.sentence,
       line: fbPrompt,
       fillBlank: fb,
@@ -525,14 +554,14 @@ export function buildAnimatedStoryboard(lesson: Lesson, scenes?: VideoScene[]): 
       speaker: 'Chiku',
       revealSpeaker: 'Anaya',
       pose: 'show',
-      stage: 'Bonus Video Quiz',
+      stage: 'Bonus Story Quiz',
       onScreenText: bq.question,
       line: bq.question,
       bonusQuiz: bq,
     });
 
     const recapLine = ensureCompleteSentence(
-      `Wonderful work, Anaya! Now revise ${topicTitle} and complete your assignment and both Basic and Advanced quizzes`
+      `And that is how Anaya mastered ${topicTitle}! Great adventure, friends—now try your assignment and both Basic and Advanced quizzes`
     );
     draft.push({
       kind: 'recap',
@@ -540,7 +569,7 @@ export function buildAnimatedStoryboard(lesson: Lesson, scenes?: VideoScene[]): 
       revealOffsetSec: 99,
       speaker: 'Chiku',
       pose: 'celebrate',
-      stage: 'Recap & Next Step',
+      stage: 'Happy Ending & Recap',
       onScreenText: recapLine,
       line: recapLine,
     });
@@ -848,6 +877,7 @@ function drawCharacter(
   const cw = ch * aspect;
   const cx = centerX + slideOffsetX;
 
+  const tilt = isSpeaking ? Math.sin(t * 6.5) * 0.032 : Math.sin(t * 1.8) * 0.01;
   ctx.save();
   ctx.beginPath();
   ctx.ellipse(cx, bottomY - 4, cw * 0.36, 13, 0, 0, Math.PI * 2);
@@ -874,8 +904,28 @@ function drawCharacter(
   }
 
   if (!isSpeaking) ctx.globalAlpha = 0.88;
-  ctx.drawImage(cutout, cx - cw / 2, bottomY - ch + bounce, cw, ch);
+  ctx.translate(cx, bottomY + bounce);
+  ctx.rotate(tilt);
+  ctx.drawImage(cutout, -cw / 2, -ch, cw, ch);
   ctx.restore();
+
+  // Animated talking waveform bars floating beside active speaker!
+  if (isSpeaking && accent) {
+    ctx.save();
+    const isLeftSide = centerX < 640;
+    const wx = isLeftSide ? cx + cw * 0.34 : cx - cw * 0.34 - 30;
+    const wy = bottomY - ch * 0.66;
+    drawRoundedRect(ctx, wx - 6, wy - 18, 42, 36, 10);
+    ctx.fillStyle = 'rgba(11, 27, 74, 0.88)';
+    ctx.fill();
+    for (let bi = 0; bi < 4; bi++) {
+      const barH = 6 + Math.abs(Math.sin(t * 12 + bi * 1.15)) * 18;
+      ctx.fillStyle = accent;
+      drawRoundedRect(ctx, wx + bi * 8, wy - barH / 2, 5, barH, 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
 
   if (label) {
     ctx.save();
@@ -967,7 +1017,35 @@ export function renderMascotVideoFrame(
   }
   ctx.restore();
 
-  // 2. Scene Board & Mascots
+  // Scene chapter progress dots along top bar for real animation-video pacing
+  ctx.save();
+  const dotCount = beats.length;
+  const dotSpacing = Math.min(28, 280 / Math.max(1, dotCount));
+  const dotsStartX = width / 2 - ((dotCount - 1) * dotSpacing) / 2;
+  beats.forEach((b, di) => {
+    const dx = dotsStartX + di * dotSpacing;
+    const dy = 37;
+    const isActive = di === beat.index;
+    const isDone = di < beat.index;
+    ctx.beginPath();
+    ctx.arc(dx, dy, isActive ? 7 + Math.sin(clampedT * 8) * 1.2 : 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = isActive
+      ? '#FBB03B'
+      : isDone
+        ? '#34D399'
+        : b.kind === 'fill_blank' || b.kind === 'bonus_quiz'
+          ? 'rgba(253, 224, 71, 0.65)'
+          : 'rgba(255, 255, 255, 0.45)';
+    ctx.fill();
+    if (isActive) {
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  });
+  ctx.restore();
+
+  // 2. Scene Board, Topic Cartoon Animation Stage & Mascots
   if (beat.kind === 'fill_blank' && beat.fillBlank) {
     const fb = beat.fillBlank;
     const cardW = 810;
@@ -1112,46 +1190,160 @@ export function renderMascotVideoFrame(
     drawCharacter(ctx, assets.cutouts.Chiku, 128, height - 116, 210, !revealed, clampedT, (1 - enter) * -70, 'Chiku · Teacher (Male)', TEACHER_STUDENT_META.Chiku.accent);
     drawCharacter(ctx, assets.cutouts.Anaya, width - 128, height - 116, 222, revealed, clampedT, (1 - enter) * 70, 'Anaya · Student (Female)', TEACHER_STUDENT_META.Anaya.accent);
   } else {
-    // Topic & Sub-topic Classroom Scene:
-    // Board displays the EXACT SAME COMPLETE SENTENCE as the subtitle below!
-    const boardW = 730;
-    const boardH = 310;
-    const boardX = width / 2 - boardW / 2;
-    const boardY = 92 + (1 - pop) * -26;
+    // Cinematic YouTube Animated Storytelling Framing:
+    // Large hero animated story window + clean matching narration board + expressive mascots with speech pointers!
+    const artW = 470;
+    const artH = 342;
+    const stageTotalW = 876;
+    const stageX = width / 2 - stageTotalW / 2;
+    const stageY = 76 + (1 - pop) * -22;
+    const boardX = stageX + artW + 16;
+    const boardW = stageTotalW - artW - 16;
+    const boardH = artH;
 
+    // Gentle moving warm sunbeams behind the story stage
     ctx.save();
-    drawRoundedRect(ctx, boardX, boardY, boardW, boardH, 24);
-    ctx.fillStyle = '#0F3D2E';
-    ctx.shadowColor = 'rgba(6, 16, 46, 0.42)';
-    ctx.shadowBlur = 22;
+    const beamGrad = ctx.createRadialGradient(width / 2, 160, 40, width / 2, 160, 460);
+    beamGrad.addColorStop(0, 'rgba(253, 224, 71, 0.16)');
+    beamGrad.addColorStop(1, 'rgba(253, 224, 71, 0)');
+    ctx.fillStyle = beamGrad;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+
+    const sceneSubtopics = extractSubtopics(lesson);
+    const themeText = `${beat.stage} ${spokenLine} ${lesson.topicName || lesson.title || ''}`;
+    const artTheme = detectTopicArtTheme(themeText);
+
+    drawAnimatedTopicStage(
+      ctx,
+      stageX,
+      stageY,
+      artW,
+      artH,
+      clampedT,
+      artTheme,
+      beat.stage,
+      sceneSubtopics
+    );
+
+    // YouTube-style Episode Title Slate ribbon on Opening Scene
+    if (beat.kind === 'intro') {
+      ctx.save();
+      drawRoundedRect(ctx, stageX + 16, stageY + artH - 64, artW - 32, 48, 12);
+      ctx.fillStyle = 'rgba(251, 176, 59, 0.96)';
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#0B1B4A';
+      ctx.textAlign = 'center';
+      const titleFit = fitFullText(
+        ctx,
+        `★ A CHIKU & ANAYA STORY: ${(lesson.topicName || lesson.title).toUpperCase()} ★`,
+        artW - 54,
+        36,
+        15,
+        10,
+        'bold'
+      );
+      ctx.font = `bold ${titleFit.fontSize}px system-ui, sans-serif`;
+      ctx.fillText(titleFit.lines[0] || lesson.title, stageX + artW / 2, stageY + artH - 35);
+      ctx.restore();
+    } else if (beat.kind === 'recap') {
+      ctx.save();
+      drawRoundedRect(ctx, stageX + 16, stageY + artH - 64, artW - 32, 48, 12);
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.96)';
+      ctx.fill();
+      ctx.strokeStyle = '#DCFCE7';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 16px system-ui, sans-serif';
+      ctx.fillText('★ STORY COMPLETE! GREAT JOB! ★', stageX + artW / 2, stageY + artH - 34);
+      ctx.restore();
+    }
+
+    // Sleek comic Storybook Narration Board matching the FULL subtitle sentence word-for-word
+    ctx.save();
+    drawRoundedRect(ctx, boardX, stageY, boardW, boardH, 24);
+    ctx.fillStyle = activeSpeaker === 'Anaya' ? '#2E1065' : '#0F3D2E';
+    ctx.shadowColor = 'rgba(6, 16, 46, 0.46)';
+    ctx.shadowBlur = 24;
     ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.lineWidth = 10;
-    ctx.strokeStyle = '#9A6324';
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = activeSpeaker === 'Anaya' ? '#C4B5FD' : '#FBB03B';
     ctx.stroke();
 
-    // Stage / Sub-topic label on board
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = 'bold 16px system-ui, sans-serif';
-    ctx.fillText(beat.stage.toUpperCase(), width / 2, boardY + 42);
-
-    // Subtle chalk divider
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
-    ctx.lineWidth = 2;
+    // Small comic speech pointer triangle facing the speaking character!
+    ctx.fillStyle = activeSpeaker === 'Anaya' ? '#2E1065' : '#0F3D2E';
     ctx.beginPath();
-    ctx.moveTo(boardX + 60, boardY + 58);
-    ctx.lineTo(boardX + boardW - 60, boardY + 58);
-    ctx.stroke();
+    if (activeSpeaker === 'Anaya') {
+      ctx.moveTo(boardX + boardW - 34, stageY + boardH - 2);
+      ctx.lineTo(boardX + boardW - 6, stageY + boardH + 22);
+      ctx.lineTo(boardX + boardW - 68, stageY + boardH - 2);
+    } else {
+      ctx.moveTo(boardX + 34, stageY + boardH - 2);
+      ctx.lineTo(boardX - 4, stageY + boardH + 22);
+      ctx.lineTo(boardX + 68, stageY + boardH - 2);
+    }
+    ctx.closePath();
+    ctx.fill();
 
-    // Exact same FULL COMPLETE sentence shown in subtitles!
-    const fitted = fitFullText(ctx, spokenLine, boardW - 84, 200, 29, 17, 'bold');
-    ctx.fillStyle = '#FFFFFF';
+    // Story chapter badge inside board
+    drawRoundedRect(ctx, boardX + 20, stageY + 18, boardW - 40, 30, 8);
+    ctx.fillStyle = activeSpeaker === 'Anaya' ? 'rgba(196, 181, 253, 0.2)' : 'rgba(251, 176, 59, 0.2)';
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = activeSpeaker === 'Anaya' ? '#DDD6FE' : '#FDE68A';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.fillText(
+      `${activeSpeaker === 'Anaya' ? 'ANAYA SAYS' : 'NARRATOR · CHIKU'}  ·  ${beat.stage.toUpperCase().slice(0, 22)}`,
+      boardX + boardW / 2,
+      stageY + 38
+    );
+
+    // Exact same FULL COMPLETE sentence shown in subtitles, with smooth kinetic highlight progress!
+    const fitted = fitFullText(ctx, spokenLine, boardW - 50, 232, 24, 15, 'bold');
+    const totalWords = Math.max(1, spokenLine.split(/\s+/).filter(Boolean).length);
+    const beatProg = Math.max(0, Math.min(1, localT / Math.max(1, beat.durationSec * 0.86)));
+    const activeWordIdx = Math.floor(beatProg * totalWords);
+    let globalWord = 0;
+
     ctx.font = `bold ${fitted.fontSize}px system-ui, sans-serif`;
-    const centerBlockY = boardY + 178 - ((fitted.lines.length - 1) * fitted.lineHeight) / 2;
-    fitted.lines.forEach((ln, i) => {
-      ctx.fillText(ln, width / 2, centerBlockY + i * fitted.lineHeight);
+    ctx.textAlign = 'left';
+    const centerBlockY = stageY + 184 - ((fitted.lines.length - 1) * fitted.lineHeight) / 2;
+    fitted.lines.forEach((ln, li) => {
+      const lineWords = ln.split(/\s+/).filter(Boolean);
+      const lineW = ctx.measureText(ln).width;
+      let wx = boardX + boardW / 2 - lineW / 2;
+      const wy = centerBlockY + li * fitted.lineHeight;
+      lineWords.forEach((word, wi) => {
+        const isCurrent = globalWord === activeWordIdx;
+        const isSpoken = globalWord < activeWordIdx;
+        const piece = wi < lineWords.length - 1 ? `${word} ` : word;
+        const pw = ctx.measureText(piece).width;
+        if (isCurrent) {
+          drawRoundedRect(ctx, wx - 3, wy - fitted.fontSize * 0.85, pw + 2, fitted.fontSize * 1.12, 5);
+          ctx.fillStyle = activeSpeaker === 'Anaya' ? 'rgba(167, 139, 250, 0.45)' : 'rgba(251, 176, 59, 0.38)';
+          ctx.fill();
+        }
+        ctx.fillStyle = isCurrent ? '#FDE047' : isSpoken ? '#FFFFFF' : 'rgba(241, 245, 249, 0.88)';
+        ctx.fillText(piece, wx, wy);
+        wx += pw;
+        globalWord += 1;
+      });
     });
+
+    // Subtle storytelling progress ribbon inside board bottom
+    const barW = boardW - 60;
+    drawRoundedRect(ctx, boardX + 30, stageY + boardH - 26, barW, 6, 3);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.fill();
+    drawRoundedRect(ctx, boardX + 30, stageY + boardH - 26, Math.max(8, barW * beatProg), 6, 3);
+    ctx.fillStyle = activeSpeaker === 'Chiku' ? '#38BDF8' : '#C084FC';
+    ctx.fill();
     ctx.restore();
 
     const slideAmt = (1 - enter) * 100;
@@ -1161,27 +1353,35 @@ export function renderMascotVideoFrame(
     drawCharacter(
       ctx,
       assets.cutouts.Chiku,
-      148,
+      118,
       height - 118,
-      250,
+      244,
       chikuSpeaking,
       clampedT,
       beat.kind === 'intro' ? -slideAmt : 0,
-      'Chiku · Teacher (Male)',
+      'Chiku · Storyteller',
       TEACHER_STUDENT_META.Chiku.accent
     );
     drawCharacter(
       ctx,
       assets.cutouts.Anaya,
-      width - 148,
+      width - 118,
       height - 118,
-      264,
+      258,
       anayaSpeaking,
       clampedT,
       beat.kind === 'student_reply' ? slideAmt : 0,
-      'Anaya · Student (Female)',
+      'Anaya · Student',
       TEACHER_STUDENT_META.Anaya.accent
     );
+  }
+
+  // Soft animated scene-cut wipe flash between scenes
+  if (localT < 0.25 && beat.index > 0) {
+    ctx.save();
+    ctx.fillStyle = `rgba(255, 255, 255, ${(1 - localT / 0.25) * 0.28})`;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
   }
 
   // 3. Full Complete Subtitle Strip (NEVER truncates words — auto-wraps cleanly!)

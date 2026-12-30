@@ -261,6 +261,7 @@ export function MascotVideoPlayer({
     };
 
     const runScene = async () => {
+      animClockRef.current = 0;
       setScenePhase('prompt');
       if (beat.revealSpeaker && (beat.kind === 'fill_blank' || beat.kind === 'bonus_quiz')) {
         // 1. Wait for Teacher (Male) to finish reading the full blank / bonus quiz question
@@ -326,14 +327,14 @@ export function MascotVideoPlayer({
       let visualSec: number;
       if (beat.revealSpeaker && (beat.kind === 'fill_blank' || beat.kind === 'bonus_quiz')) {
         if (scenePhase === 'prompt') {
-          visualSec = beat.startSec + Math.min(beat.revealOffsetSec - 0.8, 0.5 + (animClockRef.current % 1.4));
+          visualSec = beat.startSec + Math.min(beat.revealOffsetSec - 0.8, 0.25 + animClockRef.current);
         } else if (scenePhase === 'thinking') {
-          visualSec = beat.startSec + beat.revealOffsetSec - 0.6;
+          visualSec = beat.startSec + Math.max(0.1, beat.revealOffsetSec - 0.6);
         } else {
-          visualSec = beat.startSec + beat.revealOffsetSec + 0.6 + (animClockRef.current % 1.2);
+          visualSec = beat.startSec + Math.min(beat.durationSec - 0.08, beat.revealOffsetSec + 0.1 + animClockRef.current * 0.45);
         }
       } else {
-        visualSec = beat.startSec + Math.min(beat.durationSec - 0.15, 0.6 + (animClockRef.current % 3.2));
+        visualSec = beat.startSec + Math.min(beat.durationSec - 0.08, 0.08 + animClockRef.current);
       }
 
       // Gently nudge overall progress bar smoothly within the current scene range

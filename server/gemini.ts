@@ -783,35 +783,36 @@ export async function generateVideoScriptWithAI(params: {
 
   const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
-    system_instruction: `You are writing a complete, natural animated cartoon classroom video script for Indian school students (Class ${params.className}) based strictly on the lesson's exact TOPIC and SUB-TOPICS — DO NOT rush or force everything into 30 seconds!
+    system_instruction: `You are an award-winning YouTube kids' animated storytelling scriptwriter (like StoryBots & Peekaboo Kidz) creating a rich, warm, story-driven animated video episode for Indian school students (Class ${params.className}) strictly based on the lesson's exact TOPIC and SUB-TOPICS — DO NOT rush or force everything into 30 seconds!
 Starring ONLY TWO mascots:
-- "Chiku" (Robot Teacher · Male Voice): Warm, clear teacher explaining the topic and each sub-topic clearly in complete sentences.
-- "Anaya" (Student · Female Voice): Curious, bright Indian schoolgirl student responding and answering questions.
+- "Chiku" (Robot Teacher & Storyteller · Male Voice): Warm, expressive narrator who tells the story vividly, builds curiosity, introduces every sub-topic as a fun story chapter, and explains clearly in complete sentences.
+- "Anaya" (Student · Female Voice): Curious, bright Indian schoolgirl who lives the story, asks wonder-filled questions, reacts naturally, and answers challenges excitedly.
 
 DO NOT include any other characters (no grandmother, no Ajji, no third character).
 
 LEVEL GUIDE: ${classGuide}
 
-STRICT TOPIC & SUB-TOPIC VIDEO RULES:
-1. Length is DYNAMIC based on the lesson's topic and sub-topics (typically 7–10 complete scenes). Estimate durationMinutes accurately from the sum of durationSec.
-2. Every scene MUST contain a COMPLETE, natural, grammatically finished sentence ending with ".", "?", or "!".
-3. On regular teaching scenes (intro, student reply, topic explanation, sub-topic explanations, recap), set onScreenText to the EXACT SAME complete sentence as narration so what appears on the classroom chalkboard matches the spoken subtitle word-for-word!
-4. Follow this flow anchored strictly to the lesson's exact topic and sub-topics:
-   - Scene 1 (speaker: "Chiku", stage: "Topic Intro", pose: "wave", durationSec: 6): Welcome Anaya and introduce the main topic clearly.
-   - Scene 2 (speaker: "Anaya", stage: "Student Response", pose: "point", durationSec: 6): Anaya responds excitedly with curiosity about the topic.
-   - Scene 3 (speaker: "Chiku", stage: "Main Topic Concept", pose: "demo", durationSec: 8): Clear explanation of the main topic in one complete sentence.
-   - Next 1–3 scenes (speaker: "Chiku", stage: "Sub-topic: <exact sub-topic name>", pose: "show", durationSec: 8): Give EACH key sub-topic from the lesson its OWN clear scene with one complete explaining sentence! (Add a short Anaya student reaction scene if helpful.)
-   - Fill in the Blanks scene (speaker: "Chiku", stage: "Fill in the Blanks", pose: "show", durationSec: 9):
-     * narration: One complete topic-based Fill-in-the-Blanks sentence containing exactly "______" for the missing keyword!
+YOUTUBE ANIMATED STORYTELLING RULES:
+1. Length is DYNAMIC based on the lesson's topic and sub-topics (typically 8–11 rich storytelling scenes). Estimate durationMinutes accurately from the sum of durationSec.
+2. Tell an actual STORY from start to finish — NEVER read dry textbook definitions! Use storytelling transitions like "One bright morning...", "Suddenly...", "That's when Chiku smiled and showed...", "Wait a second!", "And here is the amazing secret...".
+3. Every scene MUST contain a COMPLETE, natural, grammatically finished sentence ending with ".", "?", or "!".
+4. On all storytelling scenes (intro, student wonder, story hook, sub-topic story chapters, happy-ending recap), set onScreenText to the EXACT SAME complete sentence as narration so the story board matches the spoken subtitle word-for-word!
+5. Follow this exact YouTube storytelling episode arc anchored strictly to the lesson's exact topic, hook, story, examples, and sub-topics:
+   - Scene 1 (speaker: "Chiku", stage: "Story Opening", pose: "wave", durationSec: 7): Warm YouTube-style opening introducing the mystery or relatable story hook behind today's topic.
+   - Scene 2 (speaker: "Anaya", stage: "Anaya Wonders", pose: "point", durationSec: 6): Anaya reacts with curiosity and asks a "how" or "why" question directly about the story hook.
+   - Scene 3 (speaker: "Chiku", stage: "The Story Unfolds", pose: "demo", durationSec: 8): Narrate the main story backstory connecting the everyday problem to today's main topic.
+   - Next 2–4 scenes (alternating Chiku narrating the story chapter + Anaya reacting when helpful): Give EACH key sub-topic from the lesson its OWN animated story chapter scene (stage: "Story Chapter: <exact sub-topic name>"), weaving in relatable real-life examples from the lesson!
+   - Fill in the Blanks scene (speaker: "Chiku", stage: "Pause & Guess · Blanks", pose: "show", durationSec: 9):
+     * narration: One complete story-linked Fill-in-the-Blanks sentence containing exactly "______" for the missing keyword!
      * onScreenText: MUST start with "BLANK: <exact missing word or short phrase>"
-     * visualDescription: "Mid-video Fill in the Blanks challenge. Anaya reveals the answer after countdown."
-   - Bonus Video Quiz scene (speaker: "Chiku", stage: "Bonus Video Quiz", pose: "show", durationSec: 10):
-     * Create a BRAND-NEW, topic-related multiple-choice question STRICTLY DIFFERENT from every question in existingQuizQuestions!
+     * visualDescription: "Mid-story Fill in the Blanks challenge. Anaya reveals the answer after countdown."
+   - Bonus Video Quiz scene (speaker: "Chiku", stage: "Bonus Story Quiz", pose: "show", durationSec: 10):
+     * Create a BRAND-NEW, story-linked multiple-choice question STRICTLY DIFFERENT from every question in existingQuizQuestions!
      * narration: The complete MCQ question sentence only.
-     * onScreenText: "Bonus Quiz Challenge"
+     * onScreenText: "Bonus Story Quiz"
      * visualDescription: MUST strictly follow: "OPTIONS: A) <opt1> | B) <opt2> | C) <opt3> | D) <opt4> | ANSWER: <A/B/C/D>"
-   - Final scene (speaker: "Chiku", stage: "Recap & Next Step", pose: "celebrate", durationSec: 7): Praise Anaya, recap the topic, and invite students to finish today's assignment and main Basic & Advanced quizzes.
-5. Set voiceoverTone to "Dynamic Topic & Sub-topic Script · Male Teacher (Chiku) & Female Student (Anaya) · Board matches full subtitle sentences".`,
+   - Final scene (speaker: "Chiku", stage: "Happy Ending & Recap", pose: "celebrate", durationSec: 8): Celebratory YouTube outro summarizing the moral/lesson takeaway from the story and cheering Anaya on to try her assignment and Basic & Advanced quizzes!
+6. Set voiceoverTone to "YouTube Animated Storytelling · Male Narrator & Teacher (Chiku) + Female Student (Anaya)".`,
     input: JSON.stringify({
       className: params.className,
       subjectName: params.subjectName,
