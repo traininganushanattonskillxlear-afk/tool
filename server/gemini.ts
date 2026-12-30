@@ -5,7 +5,15 @@ export const geminiClient = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+// TTS requires v1beta (SDK 3.0+ defaults to v1).
+export const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
 const MODEL_NAME = 'gemini-3.5-flash-lite';
+const TTS_MODEL_NAME = 'gemini-3.8-flash-lite-tts';
 
 const CLASS_GUIDES: Record<string, string> = {
   '4': 'Class 4 (ages 9–10, Beginner): Use very simple everyday words, cheerful short stories, playful relatable examples (games, cartoons, family phone, pets, school), and very short sentences. NEVER use Class 8/9 or university jargon like "neural network backpropagation" or "stochastic gradient".',
@@ -1161,3 +1169,52 @@ CRITICAL RULES:
 
   return parseJsonResponse<Record<string, unknown>>(interaction.output_text);
 }
+
+export async function synthesizeSpeechWithAI(params: {
+  text: string;
+  speaker: 'Chiku' | 'Anaya';
+}): Promise<{ audioBase64: string; mimeType: string }> {
+  const cleanText = params.text.replace(/\s+/g, ' ').trim().slice(0, 800);
+  if (!cleanText) {
+    throw new Error('Empty text cannot be synthesized.');
+  }
+
+  const isTeacher = params.speaker === 'Chiku';
+  const interaction = await audioAi.interactions.create({
+    model: TTS_MODEL_NAME,
+    input: [
+      {
+        type: 'text',
+        text: cleanText,
+        annotations: [
+          {
+            type: 'speech_metadata',
+            style: isTeacher
+              ? 'Warm, friendly, clear male school teacher explaining a concept gently to students'
+              : 'Bright, cheerful, curious young female student answering clearly in class',
+          },
+        ],
+      },
+    ],
+    response_format: { type: 'audio' },
+    generation_config: {
+      speech_config: [
+        {
+          language: 'en-IN',
+          voice: isTeacher ? 'Charon' : 'Kore',
+        },
+      ],
+    },
+    store: false,
+  });
+
+  const audio = interaction.output_audio;
+  if (!audio?.data) {
+    throw new Error('TTS service did not return audio data.');
+  }
+  return {
+    audioBase64: audio.data,
+    mimeType: audio.mime_type || 'audio/wav',
+  };
+}
+

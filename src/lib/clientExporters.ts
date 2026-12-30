@@ -1414,14 +1414,14 @@ export async function clientDownloadLessonZip(params: {
     );
   }
 
-  // Include rendered 30-second animated cartoon video (.mp4) directly inside the Complete ZIP
+  // Include rendered animated cartoon video (.mp4 with voiceover audio) directly inside the Complete ZIP
   try {
     const { exportMascotVideoBlob } = await import('./mascotVideoEngine.ts');
     const { blob: videoBlob, ext } = await exportMascotVideoBlob({
       lesson: params.lesson,
       scenes: params.video?.scenes,
     });
-    zip.file(`${slug}_30s_Video.${ext}`, videoBlob);
+    zip.file(`${slug}_Video.${ext}`, videoBlob);
   } catch (err) {
     console.warn('[ZIP] Could not render MP4 video into ZIP bundle:', err);
   }

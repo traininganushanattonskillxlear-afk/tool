@@ -66,6 +66,7 @@ export function MascotVideoPlayer({
 
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportStatus, setExportStatus] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -461,28 +462,35 @@ export function MascotVideoPlayer({
     setExporting(true);
     setExportError(null);
     setExportProgress(2);
+    setExportStatus('Preparing voiceover...');
     try {
-      const { blob, ext } = await exportMascotVideoBlob({
+      const { blob, ext, hasVoiceover, voiceoverWarning } = await exportMascotVideoBlob({
         lesson,
         scenes,
         syllabusTitle,
         onProgress: setExportProgress,
+        onStatus: setExportStatus,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `Day_${lesson.dayNumber}_Chiku_Anaya_30s.${ext}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+      a.download = `Day_${lesson.dayNumber}_Chiku_Anaya_Video.${ext}`.replace(/[^a-zA-Z0-9._-]/g, '_');
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
-      if (ext !== 'mp4') {
-        setExportError('Downloaded WebM because this browser lacks MP4 encoding. Use Chrome, Edge, or Safari for MP4.');
+      if (voiceoverWarning) {
+        setExportError(voiceoverWarning);
+      } else if (!hasVoiceover) {
+        setExportError('Video downloaded without voiceover because audio encoding was unavailable.');
+      } else if (ext !== 'mp4') {
+        setExportError('Downloaded WebM (with voiceover) because this browser lacks MP4 encoding. Use Chrome, Edge, or Safari for MP4.');
       }
     } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'Could not export 30s MP4 video.');
+      setExportError(err instanceof Error ? err.message : 'Could not export video.');
     } finally {
       setExporting(false);
+      setExportStatus('');
     }
   };
 
@@ -521,7 +529,7 @@ export function MascotVideoPlayer({
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-[#00A8E8] text-[#06102E] rounded-lg hover:bg-sky-300 cursor-pointer disabled:opacity-60"
           >
             {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-            {exporting ? `Encoding MP4 ${exportProgress}%` : 'Download MP4'}
+            {exporting ? `${exportStatus || 'Encoding MP4'} ${exportProgress}%` : 'Download MP4 (With Voice)'}
           </button>
         </div>
       </div>

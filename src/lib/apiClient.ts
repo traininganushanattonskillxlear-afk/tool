@@ -18,6 +18,7 @@ import {
   clientDownloadTheoryPdf,
   clientDownloadWeeklyWorksheetPdf,
 } from './clientExporters.ts';
+import { buildLocalPptSlides } from './localPptBuilder.ts';
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -173,7 +174,19 @@ export async function apiGeneratePpt(params: {
   mode?: 'day' | 'chapter';
   lesson: Partial<Lesson>;
 }) {
-  return postJson<{ slides: PptContent['slides'] }>('/api/ai/generate-ppt', params);
+  const res = await fetch('/api/ai/generate-ppt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (res.status === 404) {
+    return buildLocalPptSlides(params);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Request failed (${res.status}).`);
+  }
+  return data as { slides: PptContent['slides'] };
 }
 
 export async function apiGenerateVideo(params: {

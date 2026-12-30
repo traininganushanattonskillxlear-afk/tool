@@ -1228,14 +1228,360 @@ export function renderMascotVideoFrame(
   ctx.restore();
 }
 
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+interface VoiceClipResult {
+  buffer: AudioBuffer | null;
+  error?: string;
+  fatalStatus?: number;
+}
+
+async function fetchVoiceoverClip(
+  speaker: ActiveMascot,
+  text: string,
+  decodeCtx: AudioContext
+): Promise<VoiceClipResult> {
+  const payload = { text: cleanText(text).slice(0, 800), speaker };
+  if (!payload.text) return { buffer: null };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch('/api/ai/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const errMsg = data?.error || `Voiceover request failed (${res.status}).`;
+        if (res.status === 404 || res.status === 401 || res.status === 403) {
+          return { buffer: null, error: errMsg, fatalStatus: res.status };
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        return { buffer: null, error: errMsg };
+      }
+      const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
+      if (!data?.audioBase64) {
+        return { buffer: null, error: 'Voiceover service returned empty audio.' };
+      }
+      const wavBuffer = base64ToArrayBuffer(data.audioBase64);
+      const decoded = await decodeCtx.decodeAudioData(wavBuffer.slice(0));
+      return { buffer: decoded };
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      return {
+        buffer: null,
+        error: err instanceof Error ? err.message : 'Failed to fetch voiceover clip.',
+      };
+    }
+  }
+  return { buffer: null };
+}
+
+interface ExportTimelineAudio {
+  beats: AnimatedBeat[];
+  audioBuffer: AudioBuffer | null;
+  hasVoiceover: boolean;
+  voiceoverWarning?: string;
+}
+
+async function buildVoiceoverTimeline(
+  baseBeats: AnimatedBeat[],
+  onStatus?: (label: string) => void,
+  onProgress?: (pct: number) => void
+): Promise<ExportTimelineAudio> {
+  const AudioCtx =
+    typeof window !== 'undefined'
+      ? window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      : undefined;
+  if (!AudioCtx || typeof OfflineAudioContext === 'undefined') {
+    return {
+      beats: baseBeats,
+      audioBuffer: null,
+      hasVoiceover: false,
+      voiceoverWarning: 'Web Audio API unavailable in this browser; exported video has no audio.',
+    };
+  }
+
+  interface PendingSegment {
+    beatIdx: number;
+    role: 'main' | 'reveal';
+    speaker: ActiveMascot;
+    text: string;
+    buffer: AudioBuffer | null;
+  }
+
+  const segments: PendingSegment[] = [];
+  baseBeats.forEach((beat, beatIdx) => {
+    segments.push({
+      beatIdx,
+      role: 'main',
+      speaker: beat.speaker,
+      text: beat.line,
+      buffer: null,
+    });
+    if (beat.revealSpeaker && (beat.kind === 'fill_blank' || beat.kind === 'bonus_quiz')) {
+      const answerLine =
+        beat.kind === 'fill_blank' && beat.fillBlank
+          ? beat.fillBlank.studentLine
+          : beat.kind === 'bonus_quiz' && beat.bonusQuiz
+            ? beat.bonusQuiz.studentLine
+            : '';
+      if (answerLine) {
+        segments.push({
+          beatIdx,
+          role: 'reveal',
+          speaker: beat.revealSpeaker,
+          text: answerLine,
+          buffer: null,
+        });
+      }
+    }
+  });
+
+  const decodeCtx = new AudioCtx();
+  let completed = 0;
+  let successCount = 0;
+  let fatalError: string | undefined;
+  let lastError: string | undefined;
+
+  try {
+    // Probe first clip so static deploys without /api/ai/tts fail fast instead of spamming requests
+    if (segments.length > 0) {
+      onStatus?.(`Generating voiceover 1/${segments.length}...`);
+      const first = await fetchVoiceoverClip(segments[0].speaker, segments[0].text, decodeCtx);
+      segments[0].buffer = first.buffer;
+      if (first.buffer) successCount += 1;
+      else {
+        lastError = first.error;
+        if (first.fatalStatus) fatalError = first.error;
+      }
+      completed = 1;
+      onProgress?.(Math.min(42, Math.round((completed / segments.length) * 42)));
+    }
+
+    if (!fatalError && segments.length > 1) {
+      const concurrency = 3;
+      let nextIdx = 1;
+      const workers = Array.from({ length: Math.min(concurrency, segments.length - 1) }, async () => {
+        while (nextIdx < segments.length && !fatalError) {
+          const i = nextIdx;
+          nextIdx += 1;
+          const seg = segments[i];
+          const res = await fetchVoiceoverClip(seg.speaker, seg.text, decodeCtx);
+          seg.buffer = res.buffer;
+          if (res.buffer) {
+            successCount += 1;
+          } else {
+            lastError = res.error;
+            if (res.fatalStatus) fatalError = res.error;
+          }
+          completed += 1;
+          onStatus?.(`Generating voiceover ${completed}/${segments.length}...`);
+          onProgress?.(Math.min(42, Math.round((completed / segments.length) * 42)));
+        }
+      });
+      await Promise.all(workers);
+    }
+  } finally {
+    await decodeCtx.close().catch(() => {});
+  }
+
+  if (successCount === 0) {
+    return {
+      beats: baseBeats,
+      audioBuffer: null,
+      hasVoiceover: false,
+      voiceoverWarning:
+        fatalError ||
+        lastError ||
+        'Could not generate voiceover audio. Video was exported silently.',
+    };
+  }
+
+  // Re-time every beat directly from ACTUAL decoded spoken audio length so no sentence is ever cut off!
+  const placedClips: Array<{ startSec: number; buffer: AudioBuffer; addChirp: boolean }> = [];
+  const leadPad = 0.2;
+  const tailPause = 0.55;
+  const thinkPause = 1.05;
+
+  let cursor = 0;
+  const syncedBeats: AnimatedBeat[] = baseBeats.map((beat, idx) => {
+    const mainSeg = segments.find((s) => s.beatIdx === idx && s.role === 'main');
+    const revealSeg = segments.find((s) => s.beatIdx === idx && s.role === 'reveal');
+    const startSec = Number(cursor.toFixed(3));
+
+    if (revealSeg) {
+      const mainDur = mainSeg?.buffer
+        ? mainSeg.buffer.duration
+        : Math.max(3.5, beat.revealOffsetSec - leadPad - thinkPause);
+      if (mainSeg?.buffer) {
+        placedClips.push({
+          startSec: startSec + leadPad,
+          buffer: mainSeg.buffer,
+          addChirp: true,
+        });
+      }
+      const revealOffsetSec = Number((leadPad + mainDur + thinkPause).toFixed(3));
+      const revDur = revealSeg.buffer ? revealSeg.buffer.duration : 2.8;
+      if (revealSeg.buffer) {
+        placedClips.push({
+          startSec: startSec + revealOffsetSec,
+          buffer: revealSeg.buffer,
+          addChirp: false,
+        });
+      }
+      const durationSec = Number((revealOffsetSec + revDur + tailPause).toFixed(3));
+      const endSec = Number((startSec + durationSec).toFixed(3));
+      cursor = endSec;
+      return {
+        ...beat,
+        startSec,
+        endSec,
+        durationSec,
+        revealOffsetSec,
+      };
+    } else {
+      const mainDur = mainSeg?.buffer
+        ? mainSeg.buffer.duration
+        : Math.max(3.5, beat.durationSec - leadPad - tailPause);
+      if (mainSeg?.buffer) {
+        placedClips.push({
+          startSec: startSec + leadPad,
+          buffer: mainSeg.buffer,
+          addChirp: beat.speaker === 'Chiku',
+        });
+      }
+      const durationSec = Number((leadPad + mainDur + tailPause).toFixed(3));
+      const endSec = Number((startSec + durationSec).toFixed(3));
+      cursor = endSec;
+      return {
+        ...beat,
+        startSec,
+        endSec,
+        durationSec,
+        revealOffsetSec: durationSec,
+      };
+    }
+  });
+
+  const totalSec = getStoryboardDurationSec(syncedBeats);
+  const targetSampleRate = 48000;
+  const totalSamples = Math.max(targetSampleRate, Math.ceil((totalSec + 0.15) * targetSampleRate));
+  const offline = new OfflineAudioContext(1, totalSamples, targetSampleRate);
+
+  for (const clip of placedClips) {
+    if (clip.addChirp) {
+      const chirpStart = Math.max(0, clip.startSec - 0.12);
+      const osc = offline.createOscillator();
+      const gain = offline.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(480, chirpStart);
+      osc.frequency.exponentialRampToValueAtTime(720, chirpStart + 0.055);
+      gain.gain.setValueAtTime(0.045, chirpStart);
+      gain.gain.exponentialRampToValueAtTime(0.0008, chirpStart + 0.085);
+      osc.connect(gain);
+      gain.connect(offline.destination);
+      osc.start(chirpStart);
+      osc.stop(chirpStart + 0.095);
+    }
+
+    const src = offline.createBufferSource();
+    src.buffer = clip.buffer;
+    src.connect(offline.destination);
+    src.start(clip.startSec);
+  }
+
+  const audioBuffer = await offline.startRendering();
+  const partialWarning =
+    successCount < segments.length
+      ? `Generated ${successCount} of ${segments.length} voiceover clips; some scenes may be quiet.`
+      : undefined;
+
+  return {
+    beats: syncedBeats,
+    audioBuffer,
+    hasVoiceover: true,
+    voiceoverWarning: partialWarning,
+  };
+}
+
+async function findSupportedAacConfig(
+  preferredRate: number
+): Promise<{ config: AudioEncoderConfig; numberOfChannels: number; sampleRate: number } | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') return null;
+  const candidates: Array<{ sampleRate: number; numberOfChannels: number; bitrate: number }> = [
+    { sampleRate: preferredRate, numberOfChannels: 1, bitrate: 96_000 },
+    { sampleRate: preferredRate, numberOfChannels: 2, bitrate: 128_000 },
+    { sampleRate: 44100, numberOfChannels: 1, bitrate: 96_000 },
+    { sampleRate: 44100, numberOfChannels: 2, bitrate: 128_000 },
+  ];
+  for (const c of candidates) {
+    try {
+      const cfg: AudioEncoderConfig = {
+        codec: 'mp4a.40.2',
+        sampleRate: c.sampleRate,
+        numberOfChannels: c.numberOfChannels,
+        bitrate: c.bitrate,
+      };
+      const res = await AudioEncoder.isConfigSupported(cfg);
+      if (res.supported) {
+        return {
+          config: res.config || cfg,
+          numberOfChannels: c.numberOfChannels,
+          sampleRate: c.sampleRate,
+        };
+      }
+    } catch {
+      // try next AAC config
+    }
+  }
+  return null;
+}
+
+async function resampleMonoBuffer(source: AudioBuffer, targetRate: number): Promise<Float32Array> {
+  if (source.sampleRate === targetRate) {
+    return source.getChannelData(0);
+  }
+  const length = Math.max(1, Math.ceil(source.duration * targetRate));
+  const offline = new OfflineAudioContext(1, length, targetRate);
+  const src = offline.createBufferSource();
+  src.buffer = source;
+  src.connect(offline.destination);
+  src.start(0);
+  const rendered = await offline.startRendering();
+  return rendered.getChannelData(0);
+}
+
 export async function exportMascotVideoBlob(params: {
   lesson: Lesson;
   scenes?: VideoScene[];
   syllabusTitle?: string;
   onProgress?: (pct: number) => void;
-}): Promise<{ blob: Blob; ext: 'mp4' | 'webm' }> {
+  onStatus?: (label: string) => void;
+}): Promise<{ blob: Blob; ext: 'mp4' | 'webm'; hasVoiceover: boolean; voiceoverWarning?: string }> {
+  params.onStatus?.('Preparing classroom scenes...');
   const assets = await loadMascotVideoAssets();
-  const beats = buildAnimatedStoryboard(params.lesson, params.scenes);
+  const baseBeats = buildAnimatedStoryboard(params.lesson, params.scenes);
+
+  // 1. Synthesize real Male Teacher (Chiku) & Female Student (Anaya) voiceovers and sync scene durations!
+  const timeline = await buildVoiceoverTimeline(baseBeats, params.onStatus, params.onProgress);
+  const beats = timeline.beats;
   const totalSec = getStoryboardDurationSec(beats);
   const width = 1280;
   const height = 720;
@@ -1251,9 +1597,10 @@ export async function exportMascotVideoBlob(params: {
   const drawAt = (sec: number) =>
     renderMascotVideoFrame(ctx, width, height, sec, beats, params.lesson, assets, params.syllabusTitle);
 
-  if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
+  const hasWebCodecsVideo = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+  let supportedVideo: VideoEncoderConfig | null = null;
+  if (hasWebCodecsVideo) {
     const codecs = ['avc1.42001f', 'avc1.420028', 'avc1.4d002a', 'avc1.640028'];
-    let supported: VideoEncoderConfig | null = null;
     for (const codec of codecs) {
       try {
         const res = await VideoEncoder.isConfigSupported({
@@ -1264,62 +1611,173 @@ export async function exportMascotVideoBlob(params: {
           framerate: fps,
         });
         if (res.supported) {
-          supported = res.config || { codec, width, height, bitrate: 2_600_000, framerate: fps };
+          supportedVideo = res.config || { codec, width, height, bitrate: 2_600_000, framerate: fps };
           break;
         }
       } catch {
         // try next codec profile
       }
     }
+  }
 
-    if (supported) {
-      const target = new ArrayBufferTarget();
-      const muxer = new Muxer({
-        target,
-        video: { codec: 'avc', width, height },
-        fastStart: 'in-memory',
-      });
-      const encoder = new VideoEncoder({
-        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+  const supportedAac =
+    supportedVideo && timeline.audioBuffer
+      ? await findSupportedAacConfig(timeline.audioBuffer.sampleRate)
+      : null;
+
+  // Path A: Fast offline H.264 + AAC MP4 muxing (includes voiceover!)
+  // Only skip Path A when we have voiceover audio AND AudioEncoder AAC is unsupported, so MediaRecorder can still capture the audio!
+  const canUseWebCodecs = Boolean(supportedVideo && (!timeline.audioBuffer || supportedAac));
+  if (canUseWebCodecs && supportedVideo) {
+    params.onStatus?.(
+      supportedAac ? 'Encoding MP4 with voiceover...' : 'Encoding MP4 video...'
+    );
+    const target = new ArrayBufferTarget();
+    const muxer = new Muxer({
+      target,
+      video: { codec: 'avc', width, height },
+      ...(supportedAac
+        ? {
+            audio: {
+              codec: 'aac',
+              numberOfChannels: supportedAac.numberOfChannels,
+              sampleRate: supportedAac.sampleRate,
+            },
+          }
+        : {}),
+      fastStart: 'in-memory',
+    });
+
+    let fatalEncodeError: unknown = null;
+    const videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (err) => {
+        fatalEncodeError = err;
+      },
+    });
+    videoEncoder.configure(supportedVideo);
+
+    let audioEncoder: AudioEncoder | null = null;
+    if (supportedAac && timeline.audioBuffer) {
+      audioEncoder = new AudioEncoder({
+        output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
         error: (err) => {
-          throw err;
+          fatalEncodeError = err;
         },
       });
-      encoder.configure(supported);
+      audioEncoder.configure(supportedAac.config);
 
-      const frameDurationUs = Math.round(1_000_000 / fps);
-      for (let i = 0; i < totalFrames; i++) {
-        drawAt(i / fps);
-        const frame = new VideoFrame(canvas, {
-          timestamp: i * frameDurationUs,
-          duration: frameDurationUs,
+      const pcmMono = await resampleMonoBuffer(timeline.audioBuffer, supportedAac.sampleRate);
+      const chunkFrames = 1024;
+      const numCh = supportedAac.numberOfChannels;
+      const sr = supportedAac.sampleRate;
+
+      for (let offset = 0; offset < pcmMono.length; offset += chunkFrames) {
+        if (fatalEncodeError) throw fatalEncodeError;
+        const frames = Math.min(chunkFrames, pcmMono.length - offset);
+        const slice = pcmMono.subarray(offset, offset + frames);
+        const planar = new Float32Array(frames * numCh);
+        for (let ch = 0; ch < numCh; ch++) {
+          planar.set(slice, ch * frames);
+        }
+        const audioData = new AudioData({
+          format: 'f32-planar',
+          sampleRate: sr,
+          numberOfFrames: frames,
+          numberOfChannels: numCh,
+          timestamp: Math.round((offset / sr) * 1_000_000),
+          data: planar,
         });
-        encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
-        frame.close();
-        if (i % 12 === 0) {
-          params.onProgress?.(Math.min(95, Math.round((i / totalFrames) * 95)));
+        audioEncoder.encode(audioData);
+        audioData.close();
+        if (offset % (chunkFrames * 64) === 0) {
           await new Promise((r) => setTimeout(r, 0));
         }
       }
-
-      await encoder.flush();
-      encoder.close();
-      muxer.finalize();
-      params.onProgress?.(100);
-      return { blob: new Blob([target.buffer], { type: 'video/mp4' }), ext: 'mp4' };
+      await audioEncoder.flush();
+      audioEncoder.close();
     }
+
+    const basePct = timeline.audioBuffer ? 44 : 4;
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    for (let i = 0; i < totalFrames; i++) {
+      if (fatalEncodeError) throw fatalEncodeError;
+      drawAt(i / fps);
+      const frame = new VideoFrame(canvas, {
+        timestamp: i * frameDurationUs,
+        duration: frameDurationUs,
+      });
+      videoEncoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+      frame.close();
+      if (i % 12 === 0) {
+        const encPct = Math.round((i / totalFrames) * (96 - basePct));
+        params.onProgress?.(Math.min(96, basePct + encPct));
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+
+    await videoEncoder.flush();
+    videoEncoder.close();
+    if (fatalEncodeError) throw fatalEncodeError;
+    muxer.finalize();
+    params.onProgress?.(100);
+    return {
+      blob: new Blob([target.buffer], { type: 'video/mp4' }),
+      ext: 'mp4',
+      hasVoiceover: Boolean(supportedAac),
+      voiceoverWarning: timeline.voiceoverWarning,
+    };
   }
 
+  // Path B: Real-time MediaRecorder with combined canvas video + voiceover audio stream
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('Video export is not supported in this browser. Please use Chrome, Edge, or Safari.');
   }
-  const mp4Type = ['video/mp4;codecs=avc1.42E01E', 'video/mp4;codecs=avc1', 'video/mp4'].find((t) =>
-    MediaRecorder.isTypeSupported(t)
+  params.onStatus?.(
+    timeline.audioBuffer ? 'Recording video with voiceover...' : 'Recording video...'
   );
-  const mimeType =
-    mp4Type ||
-    (MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm');
-  const stream = canvas.captureStream(fps);
+
+  const mp4Type = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4',
+  ].find((t) => MediaRecorder.isTypeSupported(t));
+  const webmType = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9',
+    'video/webm',
+  ].find((t) => MediaRecorder.isTypeSupported(t));
+  const mimeType = mp4Type || webmType || 'video/webm';
+
+  const videoStream = canvas.captureStream(fps);
+  const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+
+  let recAudioCtx: AudioContext | null = null;
+  let audioSource: AudioBufferSourceNode | null = null;
+  let attachedAudio = false;
+
+  if (timeline.audioBuffer) {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      recAudioCtx = new AudioCtx();
+      await recAudioCtx.resume().catch(() => {});
+      const dest = recAudioCtx.createMediaStreamDestination();
+      audioSource = recAudioCtx.createBufferSource();
+      audioSource.buffer = timeline.audioBuffer;
+      audioSource.connect(dest);
+      const audioTracks = dest.stream.getAudioTracks();
+      if (audioTracks.length > 0) {
+        combinedTracks.push(...audioTracks);
+        attachedAudio = true;
+      }
+    }
+  }
+
+  const stream = new MediaStream(combinedTracks);
   const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 2_600_000 });
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (e) => {
@@ -1328,17 +1786,42 @@ export async function exportMascotVideoBlob(params: {
   const done = new Promise<Blob>((resolve) => {
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
   });
-  recorder.start();
 
-  for (let i = 0; i < totalFrames; i++) {
-    drawAt(i / fps);
-    if (i % fps === 0) {
-      params.onProgress?.(Math.min(96, Math.round((i / totalFrames) * 100)));
-    }
+  drawAt(0);
+  recorder.start(200);
+  if (audioSource && attachedAudio) {
+    audioSource.start(0);
+  }
+
+  const basePct = timeline.audioBuffer ? 44 : 4;
+  const startMs = performance.now();
+  while (true) {
+    const elapsed = (performance.now() - startMs) / 1000;
+    if (elapsed >= totalSec) break;
+    drawAt(elapsed);
+    params.onProgress?.(Math.min(97, basePct + Math.round((elapsed / totalSec) * (97 - basePct))));
     await new Promise((r) => setTimeout(r, 1000 / fps));
+  }
+  drawAt(totalSec);
+
+  if (audioSource) {
+    try {
+      audioSource.stop();
+    } catch {
+      // already stopped
+    }
   }
   recorder.stop();
   const blob = await done;
+  if (recAudioCtx) {
+    await recAudioCtx.close().catch(() => {});
+  }
   params.onProgress?.(100);
-  return { blob, ext: mp4Type ? 'mp4' : 'webm' };
+  return {
+    blob,
+    ext: mp4Type ? 'mp4' : 'webm',
+    hasVoiceover: attachedAudio,
+    voiceoverWarning: timeline.voiceoverWarning,
+  };
 }
+

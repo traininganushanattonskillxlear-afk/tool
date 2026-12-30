@@ -24,6 +24,7 @@ import {
   generateVideoScriptWithAI,
   generateWeeklyAssignmentWithAI,
   runQualityCheckWithAI,
+  synthesizeSpeechWithAI,
   transformLessonWithAI,
 } from './server/gemini.ts';
 
@@ -58,6 +59,26 @@ function aiRateLimit(req: Request, res: Response, next: NextFunction) {
   }
   if (existing.count >= maxRequests) {
     res.status(429).json({ error: 'Too many AI requests. Please wait a moment and try again.' });
+    return;
+  }
+  existing.count += 1;
+  next();
+}
+
+const ttsRateBuckets = new Map<string, { count: number; resetAt: number }>();
+function ttsRateLimit(req: Request, res: Response, next: NextFunction) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxRequests = 150;
+  const existing = ttsRateBuckets.get(key);
+  if (!existing || now > existing.resetAt) {
+    ttsRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    next();
+    return;
+  }
+  if (existing.count >= maxRequests) {
+    res.status(429).json({ error: 'Too many voiceover requests. Please wait a moment and try again.' });
     return;
   }
   existing.count += 1;
@@ -369,6 +390,25 @@ app.post('/api/ai/generate-video', aiRateLimit, async (req, res) => {
     res.json({ video });
   } catch (err) {
     handleApiError(res, err, 'Failed to generate video script.');
+  }
+});
+
+const ttsSchema = z.object({
+  text: z.string().min(1).max(800),
+  speaker: z.enum(['Chiku', 'Anaya']),
+});
+
+app.post('/api/ai/tts', ttsRateLimit, async (req, res) => {
+  const parsed = ttsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid TTS request payload.' });
+    return;
+  }
+  try {
+    const result = await synthesizeSpeechWithAI(parsed.data);
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err, 'Failed to synthesize voiceover audio.');
   }
 });
 
