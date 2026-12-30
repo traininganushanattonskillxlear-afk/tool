@@ -1,16 +1,47 @@
 import { GoogleGenAI } from '@google/genai';
 
-export const geminiClient = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+let cachedGeminiKey = '';
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedAudioKey = '';
+let cachedAudioClient: GoogleGenAI | null = null;
+
+function resolveGeminiApiKey(): string {
+  const key = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  if (!key) {
+    throw new Error(
+      'GEMINI_API_KEY_MISSING: Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets (or your Vercel Project Settings > Environment Variables) and redeploy.'
+    );
+  }
+  return key;
+}
+
+export function getGeminiClient(): GoogleGenAI {
+  const key = resolveGeminiApiKey();
+  if (!cachedGeminiClient || cachedGeminiKey !== key) {
+    cachedGeminiKey = key;
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey: key,
+      vertexai: false,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedGeminiClient;
+}
 
 // TTS requires v1beta (SDK 3.0+ defaults to v1).
-export const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+export function getAudioClient(): GoogleGenAI {
+  const key = resolveGeminiApiKey();
+  if (!cachedAudioClient || cachedAudioKey !== key) {
+    cachedAudioKey = key;
+    cachedAudioClient = new GoogleGenAI({
+      apiKey: key,
+      vertexai: false,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAudioClient;
+}
 
 const MODEL_NAME = 'gemini-3.5-flash-lite';
 const TTS_MODEL_NAME = 'gemini-3.8-flash-lite-tts';
@@ -248,7 +279,7 @@ ${input.textContent ? `\nOFFICIAL SYLLABUS CONTENT:\n${input.textContent.slice(0
 
   // Attempt 1: Streaming with live progress updates
   try {
-    const stream = await geminiClient.interactions.create({
+    const stream = await getGeminiClient().interactions.create({
       model: MODEL_NAME,
       system_instruction: systemInstruction,
       input: multimodalInput,
@@ -301,7 +332,7 @@ ${input.textContent ? `\nOFFICIAL SYLLABUS CONTENT:\n${input.textContent.slice(0
       ]
     : retryPrompt;
 
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: systemInstruction,
     input: retryInput,
@@ -357,7 +388,7 @@ Sub-topic: ${params.subtopic || params.topicName}
 Learning Objective: ${params.learningObjective || `Understand ${params.topicName} clearly through real-life examples.`}
 Syllabus Context: ${params.syllabusContext.slice(0, 3000)}`;
 
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: systemInstruction,
     input: prompt,
@@ -514,7 +545,7 @@ export async function transformLessonWithAI(params: {
     regenerate_section: `Regenerate ONLY the section "${params.selectedSection || 'story'}"${params.instruction ? ` with instruction: ${params.instruction}` : ''}. Return only that field in the JSON object.`,
   };
 
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You are refining an educational lesson for ${params.className}. ${classGuide}\nTask: ${actionMap[params.action]}\nAlways maintain real-life-first pedagogy and never start directly with textbook jargon.`,
     input: JSON.stringify(params.lesson),
@@ -543,7 +574,7 @@ export async function generatePptWithAI(params: {
     ? `CHAPTER-WISE deck for "${params.chapterName || String(params.lesson.chapterName || params.lesson.title || 'Chapter')}"`
     : `LESSON deck for Day ${String(params.lesson.dayNumber || 1)}: "${String(params.lesson.title || '')}"`;
 
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You create rich, visually structured, classroom-ready PowerPoint decks for NATTON SkillX Junior (${scopeLabel}).
 LEVEL GUIDE: ${classGuide}
@@ -662,7 +693,7 @@ export async function generateVideoScriptWithAI(params: {
         .filter(Boolean)
     : [];
 
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You are writing a complete, natural animated cartoon classroom video script for Indian school students (Class ${params.className}) based strictly on the lesson's exact TOPIC and SUB-TOPICS — DO NOT rush or force everything into 30 seconds!
 Starring ONLY TWO mascots:
@@ -764,7 +795,7 @@ export async function generateAssignmentWithAI(params: {
   lesson: Record<string, unknown>;
 }) {
   const classGuide = getClassGuide(params.className);
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You design daily 2-hour class assignments strictly based on today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
 LEVEL GUIDE: ${classGuide}
@@ -868,7 +899,7 @@ export async function generateTwoLevelQuizWithAI(params: {
   lesson: Record<string, unknown>;
 }) {
   const classGuide = getClassGuide(params.className);
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You are an expert school assessment designer creating a TWO-LEVEL multiple-choice quiz for a 2-hour class lesson.
 BASE CLASS GUIDE: ${classGuide}
@@ -931,7 +962,7 @@ export async function runQualityCheckWithAI(params: {
   ppt?: Record<string, unknown> | null;
   assignment?: Record<string, unknown> | null;
 }) {
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You are a senior curriculum quality reviewer checking a daily lesson for ${params.className} BEFORE publishing.
 Evaluate exactly these 8 criteria:
@@ -981,7 +1012,7 @@ export async function generatePracticalFromTheoryWithAI(params: {
   lesson: Record<string, unknown>;
 }) {
   const classGuide = getClassGuide(params.className);
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You are an expert school lab instructor designing a hands-on Practical Activity directly based on the lesson's THEORY, TOPICS, and REAL-LIFE EXAMPLES.
 LEVEL GUIDE: ${classGuide}
@@ -1031,7 +1062,7 @@ export async function generateWeeklyAssignmentWithAI(params: {
   lessons: Array<Record<string, unknown>>;
 }) {
   const classGuide = getClassGuide(params.className);
-  const interaction = await geminiClient.interactions.create({
+  const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
     system_instruction: `You create a SINGLE Sunday Whole-Week Practice Worksheet (QUESTIONS ONLY — ABSOLUTELY NO ANSWERS!) for NATTON SkillX Junior.
 LEVEL GUIDE: ${classGuide}
@@ -1180,7 +1211,7 @@ export async function synthesizeSpeechWithAI(params: {
   }
 
   const isTeacher = params.speaker === 'Chiku';
-  const interaction = await audioAi.interactions.create({
+  const interaction = await getAudioClient().interactions.create({
     model: TTS_MODEL_NAME,
     input: [
       {

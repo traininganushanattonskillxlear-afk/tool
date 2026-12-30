@@ -50,9 +50,15 @@ export default async function handler(req: VercelReqLike, res: VercelResLike) {
     res.status(200).json(ppt);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to generate PPT content.';
-    if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    if (
+      message.includes('GEMINI_API_KEY_MISSING') ||
+      message.includes('Could not load the default credentials') ||
+      message.includes('API_KEY_INVALID') ||
+      message.includes('PERMISSION_DENIED')
+    ) {
       res.status(401).json({
-        error: 'Gemini API key is missing or invalid. Please check your key in Settings > Secrets.',
+        error:
+          'Gemini API key is missing or invalid on Vercel. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables and redeploy.',
       });
       return;
     }

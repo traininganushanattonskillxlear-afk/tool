@@ -87,9 +87,15 @@ function ttsRateLimit(req: Request, res: Response, next: NextFunction) {
 
 function handleApiError(res: Response, err: unknown, fallbackMessage: string) {
   const message = err instanceof Error ? err.message : fallbackMessage;
-  if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+  if (
+    message.includes('GEMINI_API_KEY_MISSING') ||
+    message.includes('Could not load the default credentials') ||
+    message.includes('API_KEY_INVALID') ||
+    message.includes('PERMISSION_DENIED')
+  ) {
     res.status(401).json({
-      error: 'Gemini API key is missing or invalid. Please check your key in Settings > Secrets.',
+      error:
+        'Gemini API key is missing or invalid. Please check GEMINI_API_KEY in Settings > Secrets (or your Vercel Project Settings > Environment Variables) and redeploy.',
     });
     return;
   }
@@ -290,8 +296,14 @@ app.post('/api/ai/analyze-syllabus', aiRateLimit, async (req, res) => {
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Failed to analyze the uploaded syllabus.';
     let friendly = rawMsg || 'Failed to analyze the uploaded syllabus.';
-    if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED')) {
-      friendly = 'Gemini API key is missing or invalid. Please check your key in Settings > Secrets.';
+    if (
+      rawMsg.includes('GEMINI_API_KEY_MISSING') ||
+      rawMsg.includes('Could not load the default credentials') ||
+      rawMsg.includes('API_KEY_INVALID') ||
+      rawMsg.includes('PERMISSION_DENIED')
+    ) {
+      friendly =
+        'Gemini API key is missing or invalid. Please check GEMINI_API_KEY in Settings > Secrets (or your Vercel Project Settings > Environment Variables) and redeploy.';
     } else if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
       friendly = 'AI quota limit reached. Please retry in a few moments.';
     } else {
