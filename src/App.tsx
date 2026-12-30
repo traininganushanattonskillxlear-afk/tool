@@ -7,6 +7,7 @@ import {
   ClipboardList,
   Download,
   FileUp,
+  Film,
   GraduationCap,
   Layers,
   LayoutDashboard,
@@ -333,6 +334,7 @@ function WorkspaceApp() {
     { key: 'view_student_register', label: 'View Student Register', icon: ClipboardList },
     { key: 'attendance', label: 'Attendance', icon: CalendarCheck2 },
     { key: 'certificate', label: 'Certificate', icon: Award },
+    { key: 'video_guide', label: 'Video Guide', icon: Film },
     { key: 'users_reports', label: 'Users & Reports', icon: Users },
     ...(isAdmin ? [{ key: 'audit_logs' as AdminNavKey, label: 'Audit Logs', icon: Shield }] : []),
   ];

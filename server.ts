@@ -20,6 +20,7 @@ import {
   generateFullLessonWithAI,
   generatePptWithAI,
   generatePracticalFromTheoryWithAI,
+  generateTwoLevelQuizWithAI,
   generateVideoScriptWithAI,
   generateWeeklyAssignmentWithAI,
   runQualityCheckWithAI,
@@ -382,6 +383,20 @@ app.post('/api/ai/generate-assignment', aiRateLimit, async (req, res) => {
     res.json({ result });
   } catch (err) {
     handleApiError(res, err, 'Failed to generate daily assignment.');
+  }
+});
+
+app.post('/api/ai/generate-quiz', aiRateLimit, async (req, res) => {
+  const parsed = assetSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid quiz generation request.' });
+    return;
+  }
+  try {
+    const data = await generateTwoLevelQuizWithAI(parsed.data);
+    res.json(data);
+  } catch (err) {
+    handleApiError(res, err, 'Failed to generate 2-level quiz.');
   }
 });
 

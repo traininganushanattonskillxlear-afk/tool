@@ -271,12 +271,31 @@ export async function buildQuizPdfBytes(
   lesson: Lesson,
   className: string,
   subjectName: string,
-  includeAnswers = false
+  includeAnswers = false,
+  levelFilter: 'all' | 'basic' | 'advanced' = 'all'
 ): Promise<Uint8Array> {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const logoDataUri = await getCompanyLogoDataUri();
   const yRef = { y: 42 };
   const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+  const allQuestions = lesson.quizQuestions || [];
+  const basicQs = allQuestions.filter((q) => q.level !== 'advanced');
+  const advancedQs = allQuestions.filter((q) => q.level === 'advanced');
+  const questions =
+    levelFilter === 'basic'
+      ? basicQs
+      : levelFilter === 'advanced'
+        ? advancedQs
+        : allQuestions;
+  const levelSubtitle =
+    levelFilter === 'basic'
+      ? 'Basic Level (Topics & Sub-Topics)'
+      : levelFilter === 'advanced'
+        ? 'Advanced Level (Classes 8, 9 & 10)'
+        : advancedQs.length > 0
+          ? 'Two-Level Quiz: Basic + Advanced (Classes 8–10)'
+          : 'Multiple Choice Questions';
 
   addPdfBanner(
     doc,
@@ -289,10 +308,9 @@ export async function buildQuizPdfBytes(
   doc.setTextColor(71, 85, 105);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
-  const questions = lesson.quizQuestions || [];
   addWrappedText(
     doc,
-    `${className} · ${subjectName} · Total Questions: ${questions.length}`,
+    `${className} · ${subjectName} · ${levelSubtitle} · Total Questions: ${questions.length}`,
     16,
     yRef,
     178
@@ -314,12 +332,8 @@ export async function buildQuizPdfBytes(
     yRef.y += 2;
   }
 
-  addSectionHeader(doc, includeAnswers ? 'Quiz Questions & Answer Key' : 'Multiple Choice Questions', yRef);
-
-  if (questions.length === 0) {
-    addWrappedText(doc, 'No quiz questions have been generated for this lesson yet.', 16, yRef, 178);
-  } else {
-    questions.forEach((q, idx) => {
+  const renderList = (list: typeof allQuestions, prefix: string) => {
+    list.forEach((q, idx) => {
       if (yRef.y > 250) {
         doc.addPage();
         yRef.y = 20;
@@ -327,7 +341,7 @@ export async function buildQuizPdfBytes(
       doc.setFont('helvetica', 'bold');
       doc.setTextColor(11, 27, 74);
       doc.setFontSize(10.5);
-      addWrappedText(doc, `Q${idx + 1}. ${q.question}`, 16, yRef, 178);
+      addWrappedText(doc, `${prefix}${idx + 1}. ${q.question}`, 16, yRef, 178);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(10);
 
@@ -362,6 +376,31 @@ export async function buildQuizPdfBytes(
       }
       yRef.y += 4;
     });
+  };
+
+  if (questions.length === 0) {
+    addSectionHeader(doc, levelSubtitle, yRef);
+    addWrappedText(doc, 'No quiz questions have been generated for this level yet.', 16, yRef, 178);
+  } else if (levelFilter === 'all' && basicQs.length > 0 && advancedQs.length > 0) {
+    addSectionHeader(
+      doc,
+      includeAnswers
+        ? 'Part A — Basic Level (Topics & Sub-Topics) · Answer Key'
+        : 'Part A — Basic Level (Topics & Sub-Topics)',
+      yRef
+    );
+    renderList(basicQs, 'B');
+    addSectionHeader(
+      doc,
+      includeAnswers
+        ? 'Part B — Advanced Level (Classes 8, 9 & 10) · Answer Key'
+        : 'Part B — Advanced Level (Classes 8, 9 & 10)',
+      yRef
+    );
+    renderList(advancedQs, 'A');
+  } else {
+    addSectionHeader(doc, includeAnswers ? `${levelSubtitle} · Answer Key` : levelSubtitle, yRef);
+    renderList(questions, levelFilter === 'advanced' ? 'A' : levelFilter === 'basic' ? 'B' : 'Q');
   }
 
   const pageCount = doc.getNumberOfPages();
@@ -1247,10 +1286,12 @@ export async function clientDownloadQuizPdf(
   lesson: Lesson,
   className: string,
   subjectName: string,
-  includeAnswers = false
+  includeAnswers = false,
+  levelFilter: 'all' | 'basic' | 'advanced' = 'all'
 ): Promise<void> {
-  const bytes = await buildQuizPdfBytes(lesson, className, subjectName, includeAnswers);
-  const suffix = includeAnswers ? 'Quiz_Questions_and_Answers.pdf' : 'Quiz_Questions.pdf';
+  const bytes = await buildQuizPdfBytes(lesson, className, subjectName, includeAnswers, levelFilter);
+  const levelTag = levelFilter === 'basic' ? 'Basic_' : levelFilter === 'advanced' ? 'Advanced_' : '';
+  const suffix = includeAnswers ? `${levelTag}Quiz_Questions_and_Answers.pdf` : `${levelTag}Quiz_Questions.pdf`;
   triggerBlobDownload(
     new Blob([bytes as BlobPart], { type: 'application/pdf' }),
     `Day_${lesson.dayNumber}_${lesson.title}_${suffix}`
@@ -1371,6 +1412,18 @@ export async function clientDownloadLessonZip(params: {
       `${slug}_Video_Script.txt`,
       buildVideoScriptText(params.lesson, params.video, params.className, params.subjectName)
     );
+  }
+
+  // Include rendered 30-second animated cartoon video (.mp4) directly inside the Complete ZIP
+  try {
+    const { exportMascotVideoBlob } = await import('./mascotVideoEngine.ts');
+    const { blob: videoBlob, ext } = await exportMascotVideoBlob({
+      lesson: params.lesson,
+      scenes: params.video?.scenes,
+    });
+    zip.file(`${slug}_30s_Video.${ext}`, videoBlob);
+  } catch (err) {
+    console.warn('[ZIP] Could not render MP4 video into ZIP bundle:', err);
   }
 
   const blob = await zip.generateAsync({ type: 'blob' });

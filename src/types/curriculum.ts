@@ -124,6 +124,22 @@ export interface QualityReport {
   checkedAt?: string;
 }
 
+export type TeachingProgressStatus = 'on_process' | 'completed';
+
+export type QuizLevel = 'basic' | 'advanced';
+
+export interface SessionHourBlock {
+  title: string;
+  focus: string;
+  subtopics: string[];
+  durationMinutes: number;
+}
+
+export interface TwoHourSessionPlan {
+  hour1: SessionHourBlock;
+  hour2: SessionHourBlock;
+}
+
 export interface PracticalActivity {
   title: string;
   objective: string;
@@ -131,6 +147,10 @@ export interface PracticalActivity {
   materials: string[];
   steps: string[];
   expectedOutcome: string;
+  /** Stored inside the existing practicalActivity map for zero-migration live Firestore sync. */
+  teachingStatus?: TeachingProgressStatus;
+  /** 2-hour day-wise class breakdown (Hour 1 & Hour 2 topics/sub-topics/tasks). */
+  sessionPlan?: TwoHourSessionPlan;
 }
 
 export interface QuizQuestion {
@@ -139,6 +159,8 @@ export interface QuizQuestion {
   options: string[];
   correctIndex: number;
   explanation: string;
+  /** 'basic' tests the lesson's topics & sub-topics; 'advanced' is higher-order for Classes 8, 9 & 10. */
+  level?: QuizLevel;
 }
 
 export interface Lesson {
@@ -234,6 +256,10 @@ export interface PptContent {
   updatedAt?: unknown;
 }
 
+export type MascotSpeaker = 'Chiku' | 'Anaya' | 'Ajji' | 'Narrator';
+
+export type MascotPose = 'wave' | 'point' | 'show' | 'run' | 'demo' | 'celebrate';
+
 export interface VideoScene {
   sceneNumber: number;
   stage: string;
@@ -241,6 +267,8 @@ export interface VideoScene {
   visualDescription: string;
   narration: string;
   onScreenText: string;
+  speaker?: MascotSpeaker;
+  pose?: MascotPose;
 }
 
 export interface VideoContent {

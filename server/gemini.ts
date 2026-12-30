@@ -14,6 +14,7 @@ const CLASS_GUIDES: Record<string, string> = {
   '7': 'Class 7 (ages 12–13, Intermediate): Use deeper conceptual understanding, real-world system examples (maps, spam filters, smart sensors), and cause-and-effect reasoning questions.',
   '8': 'Class 8 (ages 13–14, Intermediate to Advanced School): Introduce proper technical vocabulary with clear plain-English meanings, mini case studies, structured problem-solving, and ethical awareness.',
   '9': 'Class 9 (ages 14–15, Advanced School): Provide strong technical clarity, real industry case studies, analytical reasoning, system thinking, limitations, and responsible innovation perspectives.',
+  '10': 'Class 10 (ages 15–16, Senior School Foundation): Provide crisp technical accuracy, real-world architecture/system trade-offs, analytical evaluation, problem-solving scenarios, and ethics/governance reasoning.',
 };
 
 export function getClassGuide(className: string): string {
@@ -330,11 +331,16 @@ First tell the real-world story, relatable student situation, or origin backstor
 ALWAYS follow this exact sequence:
 Real-world Hook -> Short Relatable Story / Backstory Behind the Topic or AI Tool -> Thinking Question -> Reveal & Connect to Concept/Tool -> Simple Definition -> Detailed Explanation -> Simpler Analogy Explanation ("Let's make it simpler") -> Key Features -> Real-life Examples (mentioning real AI tools where relevant with simple stories) -> Analogy -> Real-world Applications -> Common Misconceptions -> Key Terms -> Key Takeaways -> Recap (5-6 concise points) -> Think About It (2-3 questions).
 ALSO include:
-- practicalActivity: A concrete hands-on classroom/home practical lab DIRECTLY built from today's exact theory topics, key features, and real-life examples above (title, objective, durationMinutes, materials, steps referencing the exact topic/examples taught, expectedOutcome).
-- quizQuestions: EXACTLY 5 multiple-choice quiz questions testing today's theory (id "Q1".."Q5", question, 4 options, correctIndex 0-3, short explanation).
+- practicalActivity: A concrete hands-on classroom/home practical lab DIRECTLY built from today's exact theory topics, key features, and real-life examples above (title, objective, durationMinutes, materials, steps referencing the exact topic/examples taught, expectedOutcome), PLUS a "sessionPlan" breaking the 2-hour class into:
+  - hour1: { title, focus, subtopics (2-4 concise sub-topics covered in Hour 1 — concept, story, definition & examples), durationMinutes: 60 }
+  - hour2: { title, focus, subtopics (2-4 concise items covered in Hour 2 — practical lab, topic-based assignment, Basic & Advanced quiz review), durationMinutes: 60 }
+- quizQuestions: EXACTLY 10 multiple-choice quiz questions divided into TWO levels:
+  - 5 BASIC level questions (id "B1".."B5", level "basic"): directly based on today's exact topics, sub-topics, definitions, and examples.
+  - 5 ADVANCED level questions (id "A1".."A5", level "advanced"): a little higher level suited for Class 8, 9 & 10 students (real-world scenarios, multi-step reasoning, limitations/trade-offs, comparing concepts, debugging/evaluating outputs).
+  Each question has: id, level ("basic" or "advanced"), question, options (4 choices), correctIndex (0-3), short explanation.
 Stay strictly aligned with the syllabus topic. Use vivid, culturally relatable school-age names and situations.`;
 
-  const prompt = `Create the complete Day ${params.dayNumber} lesson (Theory + Hands-on Practical + 5-question Quiz).
+  const prompt = `Create the complete Day ${params.dayNumber} 2-hour session lesson (Theory + Hands-on Practical + 2-Hour Session Plan + 10-question 2-Level Quiz: 5 Basic + 5 Advanced).
 Class: ${params.className}
 Subject: ${params.subjectName}
 Chapter: ${params.chapterName}
@@ -410,8 +416,34 @@ Syllabus Context: ${params.syllabusContext.slice(0, 3000)}`;
               materials: { type: 'array', items: { type: 'string' } },
               steps: { type: 'array', items: { type: 'string' } },
               expectedOutcome: { type: 'string' },
+              sessionPlan: {
+                type: 'object',
+                properties: {
+                  hour1: {
+                    type: 'object',
+                    properties: {
+                      title: { type: 'string' },
+                      focus: { type: 'string' },
+                      subtopics: { type: 'array', items: { type: 'string' } },
+                      durationMinutes: { type: 'integer' },
+                    },
+                    required: ['title', 'focus', 'subtopics', 'durationMinutes'],
+                  },
+                  hour2: {
+                    type: 'object',
+                    properties: {
+                      title: { type: 'string' },
+                      focus: { type: 'string' },
+                      subtopics: { type: 'array', items: { type: 'string' } },
+                      durationMinutes: { type: 'integer' },
+                    },
+                    required: ['title', 'focus', 'subtopics', 'durationMinutes'],
+                  },
+                },
+                required: ['hour1', 'hour2'],
+              },
             },
-            required: ['title', 'objective', 'durationMinutes', 'materials', 'steps', 'expectedOutcome'],
+            required: ['title', 'objective', 'durationMinutes', 'materials', 'steps', 'expectedOutcome', 'sessionPlan'],
           },
           quizQuestions: {
             type: 'array',
@@ -419,12 +451,13 @@ Syllabus Context: ${params.syllabusContext.slice(0, 3000)}`;
               type: 'object',
               properties: {
                 id: { type: 'string' },
+                level: { type: 'string', enum: ['basic', 'advanced'] },
                 question: { type: 'string' },
                 options: { type: 'array', items: { type: 'string' } },
                 correctIndex: { type: 'integer' },
                 explanation: { type: 'string' },
               },
-              required: ['id', 'question', 'options', 'correctIndex', 'explanation'],
+              required: ['id', 'level', 'question', 'options', 'correctIndex', 'explanation'],
             },
           },
         },
@@ -615,30 +648,62 @@ export async function generateVideoScriptWithAI(params: {
   lesson: Record<string, unknown>;
 }) {
   const classGuide = getClassGuide(params.className);
+  const existingQuizQuestions = Array.isArray(params.lesson.quizQuestions)
+    ? (params.lesson.quizQuestions as Array<{ question?: string }>)
+        .map((q) => String(q?.question || '').trim())
+        .filter(Boolean)
+    : [];
+
   const interaction = await geminiClient.interactions.create({
     model: MODEL_NAME,
-    system_instruction: `You are writing a captivating, story-first animated educational video script matching the exact daily lesson (for Class ${params.className}).
+    system_instruction: `You are writing a complete, natural animated cartoon classroom video script for Indian school students (Class ${params.className}) based strictly on the lesson's exact TOPIC and SUB-TOPICS — DO NOT rush or force everything into 30 seconds!
+Starring ONLY TWO mascots:
+- "Chiku" (Robot Teacher · Male Voice): Warm, clear teacher explaining the topic and each sub-topic clearly in complete sentences.
+- "Anaya" (Student · Female Voice): Curious, bright Indian schoolgirl student responding and answering questions.
+
+DO NOT include any other characters (no grandmother, no Ajji, no third character).
+
 LEVEL GUIDE: ${classGuide}
 
-CRITICAL STORY-FIRST RULE (NO EXCEPTIONS):
-- NEVER jump directly into the main topic, textbook heading, or AI tool name in Scene 1 or Scene 2!
-- Do NOT say "Today we are going to learn about..." or "Welcome! Today's topic is...".
-- EVERY topic and EVERY AI tool introduced MUST begin with the **story behind it** — a relatable everyday character problem, curiosity moment, or simple origin story explaining WHY people needed this idea or AI tool in the first place.
-- Follow this EXACT 9-scene sequence:
-  1. "Story Opening" — A vivid mini-story with relatable student characters facing a real everyday challenge (still DO NOT name the main topic/definition!).
-  2. "The Story Behind It" — Share the backstory or origin: why humans/inventors built this idea or AI tool to solve that exact problem.
-  3. "Curiosity Question" — Pause the story and ask the viewer an intriguing question ("Wait… how could a machine possibly figure that out?").
-  4. "Topic & Tool Reveal" — ONLY NOW reveal the main topic or AI tool name naturally as the answer to the story!
-  5. "Simple Definition" — Explain what it means in one crisp, friendly line tied back to the story.
-  6. "How It Works" — Break down how the concept or AI tool works step-by-step in simple visual scenes.
-  7. "Real-World Examples & AI Tools" — Show 2–3 relatable examples (giving a tiny 1-line story hook for any AI tool mentioned!).
-  8. "Practical & Quiz Challenge" — Tease the hands-on practical lab and quick quiz challenge for this day.
-  9. "Story Recap & Assignment" — Return to the character from Scene 1 to close the loop and announce the daily assignment.
-Keep spoken narration warm, expressive, natural, and ready for voiceover recording.`,
+STRICT TOPIC & SUB-TOPIC VIDEO RULES:
+1. Length is DYNAMIC based on the lesson's topic and sub-topics (typically 7–10 complete scenes). Estimate durationMinutes accurately from the sum of durationSec.
+2. Every scene MUST contain a COMPLETE, natural, grammatically finished sentence ending with ".", "?", or "!".
+3. On regular teaching scenes (intro, student reply, topic explanation, sub-topic explanations, recap), set onScreenText to the EXACT SAME complete sentence as narration so what appears on the classroom chalkboard matches the spoken subtitle word-for-word!
+4. Follow this flow anchored strictly to the lesson's exact topic and sub-topics:
+   - Scene 1 (speaker: "Chiku", stage: "Topic Intro", pose: "wave", durationSec: 6): Welcome Anaya and introduce the main topic clearly.
+   - Scene 2 (speaker: "Anaya", stage: "Student Response", pose: "point", durationSec: 6): Anaya responds excitedly with curiosity about the topic.
+   - Scene 3 (speaker: "Chiku", stage: "Main Topic Concept", pose: "demo", durationSec: 8): Clear explanation of the main topic in one complete sentence.
+   - Next 1–3 scenes (speaker: "Chiku", stage: "Sub-topic: <exact sub-topic name>", pose: "show", durationSec: 8): Give EACH key sub-topic from the lesson its OWN clear scene with one complete explaining sentence! (Add a short Anaya student reaction scene if helpful.)
+   - Fill in the Blanks scene (speaker: "Chiku", stage: "Fill in the Blanks", pose: "show", durationSec: 9):
+     * narration: One complete topic-based Fill-in-the-Blanks sentence containing exactly "______" for the missing keyword!
+     * onScreenText: MUST start with "BLANK: <exact missing word or short phrase>"
+     * visualDescription: "Mid-video Fill in the Blanks challenge. Anaya reveals the answer after countdown."
+   - Bonus Video Quiz scene (speaker: "Chiku", stage: "Bonus Video Quiz", pose: "show", durationSec: 10):
+     * Create a BRAND-NEW, topic-related multiple-choice question STRICTLY DIFFERENT from every question in existingQuizQuestions!
+     * narration: The complete MCQ question sentence only.
+     * onScreenText: "Bonus Quiz Challenge"
+     * visualDescription: MUST strictly follow: "OPTIONS: A) <opt1> | B) <opt2> | C) <opt3> | D) <opt4> | ANSWER: <A/B/C/D>"
+   - Final scene (speaker: "Chiku", stage: "Recap & Next Step", pose: "celebrate", durationSec: 7): Praise Anaya, recap the topic, and invite students to finish today's assignment and main Basic & Advanced quizzes.
+5. Set voiceoverTone to "Dynamic Topic & Sub-topic Script · Male Teacher (Chiku) & Female Student (Anaya) · Board matches full subtitle sentences".`,
     input: JSON.stringify({
       className: params.className,
       subjectName: params.subjectName,
-      lesson: params.lesson,
+      existingQuizQuestions,
+      lesson: {
+        dayNumber: params.lesson.dayNumber,
+        title: params.lesson.title,
+        topicName: params.lesson.topicName,
+        subtopic: params.lesson.subtopic,
+        learningObjective: params.lesson.learningObjective,
+        hook: params.lesson.hook,
+        story: params.lesson.story,
+        definition: params.lesson.definition,
+        simplerExplanation: params.lesson.simplerExplanation,
+        examples: params.lesson.examples,
+        keyTerms: params.lesson.keyTerms,
+        recap: params.lesson.recap,
+        practicalActivity: params.lesson.practicalActivity,
+      },
     }),
     generation_config: { thinking_level: 'low' },
     store: false,
@@ -658,6 +723,8 @@ Keep spoken narration warm, expressive, natural, and ready for voiceover recordi
                 sceneNumber: { type: 'integer' },
                 stage: { type: 'string' },
                 durationSec: { type: 'integer' },
+                speaker: { type: 'string', enum: ['Anaya', 'Chiku'] },
+                pose: { type: 'string', enum: ['wave', 'point', 'show', 'run', 'demo', 'celebrate'] },
                 visualDescription: { type: 'string' },
                 narration: { type: 'string' },
                 onScreenText: { type: 'string' },
@@ -666,6 +733,8 @@ Keep spoken narration warm, expressive, natural, and ready for voiceover recordi
                 'sceneNumber',
                 'stage',
                 'durationSec',
+                'speaker',
+                'pose',
                 'visualDescription',
                 'narration',
                 'onScreenText',
@@ -689,14 +758,14 @@ export async function generateAssignmentWithAI(params: {
   const classGuide = getClassGuide(params.className);
   const interaction = await geminiClient.interactions.create({
     model: MODEL_NAME,
-    system_instruction: `You design daily school assignments strictly testing ONLY today's lesson content.
+    system_instruction: `You design daily 2-hour class assignments strictly based on today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
 LEVEL GUIDE: ${classGuide}
 Produce:
-- remember: EXACTLY 2 recall questions (id: "R1", "R2")
-- understand: EXACTLY 2 comprehension questions (id: "U1", "U2")
-- apply: EXACTLY 2 practical application questions (id: "A1", "A2")
-- think: EXACTLY 1 open-ended thinking question (id: "T1")
-- creativeActivity: 1 engaging home/classroom activity (title, instructions, deliverable)
+- remember: EXACTLY 2 recall questions anchored to the main topic & sub-topics (id: "R1", "R2")
+- understand: EXACTLY 2 comprehension questions checking how/why the sub-topics work (id: "U1", "U2")
+- apply: EXACTLY 2 practical application questions directly using Hour 2 activities/real-life scenarios (id: "A1", "A2")
+- think: EXACTLY 1 higher-order open-ended thinking question (id: "T1")
+- creativeActivity: 1 engaging home/classroom activity based on the topic (title, instructions, deliverable)
 - answers: matching answer key items (questionId, section, answer, explanation) for R1, R2, U1, U2, A1, A2, T1, and C1 (rubric/sample idea for the creative activity).`,
     input: JSON.stringify({
       className: params.className,
@@ -783,6 +852,69 @@ Produce:
   });
 
   return parseJsonResponse<Record<string, unknown>>(interaction.output_text);
+}
+
+export async function generateTwoLevelQuizWithAI(params: {
+  className: string;
+  subjectName: string;
+  lesson: Record<string, unknown>;
+}) {
+  const classGuide = getClassGuide(params.className);
+  const interaction = await geminiClient.interactions.create({
+    model: MODEL_NAME,
+    system_instruction: `You are an expert school assessment designer creating a TWO-LEVEL multiple-choice quiz for a 2-hour class lesson.
+BASE CLASS GUIDE: ${classGuide}
+Produce EXACTLY 10 multiple-choice questions inside "quizQuestions":
+1. FIRST 5 QUESTIONS — BASIC LEVEL (id: "B1".."B5", level: "basic"):
+   - Strictly aligned to today's exact TOPIC, SUB-TOPICS, definitions, key terms, and classroom examples.
+   - Accessible recall, concept clarity, and direct example recognition.
+2. NEXT 5 QUESTIONS — ADVANCED LEVEL (id: "A1".."A5", level: "advanced"):
+   - Pitched slightly HIGHER for Classes 8, 9 & 10 students (ages 13–16).
+   - Focus on analytical thinking, real-world scenario problem solving, comparing approaches, identifying limitations/bias/errors, or predicting outcomes in new situations related to the same topic.
+   - Each question must still connect cleanly to the day's topic so students can stretch beyond memorization.
+Every question MUST have: id, level ("basic" or "advanced"), question, options (EXACTLY 4 crisp choices), correctIndex (0–3), and a concise explanation.`,
+    input: JSON.stringify({
+      className: params.className,
+      subjectName: params.subjectName,
+      topicName: params.lesson.topicName || params.lesson.title,
+      subtopic: params.lesson.subtopic || '',
+      learningObjective: params.lesson.learningObjective || '',
+      definition: params.lesson.definition || '',
+      detailedExplanation: String(params.lesson.detailedExplanation || '').slice(0, 4000),
+      examples: params.lesson.examples || [],
+      keyTerms: params.lesson.keyTerms || [],
+      practicalActivity: params.lesson.practicalActivity || null,
+    }),
+    generation_config: { thinking_level: 'low' },
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          quizQuestions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                level: { type: 'string', enum: ['basic', 'advanced'] },
+                question: { type: 'string' },
+                options: { type: 'array', items: { type: 'string' } },
+                correctIndex: { type: 'integer' },
+                explanation: { type: 'string' },
+              },
+              required: ['id', 'level', 'question', 'options', 'correctIndex', 'explanation'],
+            },
+          },
+        },
+        required: ['quizQuestions'],
+      },
+    },
+  });
+
+  return parseJsonResponse<{ quizQuestions: Array<Record<string, unknown>> }>(interaction.output_text);
 }
 
 export async function runQualityCheckWithAI(params: {

@@ -5,6 +5,7 @@ import type {
   PptContent,
   PracticalActivity,
   QualityReport,
+  QuizQuestion,
   SyllabusAnalysisResult,
   VideoContent,
   WeeklyWorksheet,
@@ -217,13 +218,22 @@ export async function downloadTheoryPdf(lesson: Lesson, className: string, subje
   return clientDownloadTheoryPdf(lesson, className, subjectName);
 }
 
+export async function apiGenerateTwoLevelQuiz(params: {
+  className: string;
+  subjectName: string;
+  lesson: Partial<Lesson>;
+}) {
+  return postJson<{ quizQuestions: QuizQuestion[] }>('/api/ai/generate-quiz', params);
+}
+
 export async function downloadQuizPdf(
   lesson: Lesson,
   className: string,
   subjectName: string,
-  includeAnswers = false
+  includeAnswers = false,
+  levelFilter: 'all' | 'basic' | 'advanced' = 'all'
 ) {
-  return clientDownloadQuizPdf(lesson, className, subjectName, includeAnswers);
+  return clientDownloadQuizPdf(lesson, className, subjectName, includeAnswers, levelFilter);
 }
 
 export async function downloadAssignmentPdf(

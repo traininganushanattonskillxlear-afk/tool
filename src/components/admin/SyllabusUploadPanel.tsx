@@ -113,6 +113,7 @@ export function SyllabusUploadPanel({
   const [endTime, setEndTime] = useState(savedPrefs.endTime || '18:00');
   const [startDate, setStartDate] = useState(savedPrefs.startDate || getUpcomingSaturdayIso());
   const [targetDays, setTargetDays] = useState('');
+  const [syllabusTitle, setSyllabusTitle] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeStatus, setAnalyzeStatus] = useState('');
@@ -216,12 +217,13 @@ export function SyllabusUploadPanel({
     }
 
     const { analysis, fileType, extractedContent } = meta;
+    const savedHeading = (syllabusTitle.trim() || fileName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || fileName).slice(0, 180);
     const sylId = await createSyllabusRecord({
       classId: targetClassId,
       subjectId: targetSubjectId,
       academicYear: analysis.academicYear || academicYear,
       board: analysis.board || 'School Curriculum',
-      fileName,
+      fileName: savedHeading,
       fileType,
       extractedSummary: analysis.extractedSummary,
       extractedContent,
@@ -352,7 +354,7 @@ export function SyllabusUploadPanel({
           saveAssignment({
             lessonId: firstLessonId,
             classId: targetClassId,
-            status: 'ready',
+            status: 'published',
             difficulty: assignRes.difficulty,
             remember: assignRes.remember,
             understand: assignRes.understand,
@@ -370,7 +372,7 @@ export function SyllabusUploadPanel({
             classId: targetClassId,
             durationMinutes: vidRes.durationMinutes,
             voiceoverTone: vidRes.voiceoverTone,
-            status: 'ready',
+            status: 'published',
             scenes: vidRes.scenes,
           }),
           saveLesson(
@@ -386,7 +388,7 @@ export function SyllabusUploadPanel({
               scheduledDate: firstLessonMeta.scheduledDate ? firstLessonMeta.scheduledDate.slice(0, 80) : '',
               dayNumber: firstLessonMeta.dayNumber,
               title: String(generated.title || firstLessonMeta.topicName),
-              status: 'ready',
+              status: 'published',
               assignmentStatus: 'ready',
               videoStatus: 'ready',
               versionNumber: 2,
@@ -444,12 +446,14 @@ export function SyllabusUploadPanel({
       );
 
       setExtractedMeta(res);
-      setAnalyzeStatus('Saving syllabus & scheduled days to database...');
-      const committed = await persistAnalysisToDatabase(res, file.name, true);
+      setAnalyzeStatus('Saving syllabus & scheduled days (keeping all previous data)...');
+      const displayHeading = syllabusTitle.trim() || file.name;
+      const committed = await persistAnalysisToDatabase(res, displayHeading, true);
       setExtractedMeta(null);
       setFile(null);
+      setSyllabusTitle('');
       setNotice(
-        `Saved ${res.analysis.chapters.length} chapters and ${res.analysis.dayWisePlan.length} scheduled days! Opening Day 1...`
+        `Saved "${displayHeading}" (${res.analysis.chapters.length} chapters · ${res.analysis.dayWisePlan.length} days). All previous syllabi remain intact! Opening Day 1...`
       );
       onCommitted(committed);
     } catch (err) {
@@ -465,10 +469,12 @@ export function SyllabusUploadPanel({
     setCommitting(true);
     setErrorMsg(null);
     try {
-      const committed = await persistAnalysisToDatabase(extractedMeta, file.name, true);
+      const displayHeading = syllabusTitle.trim() || file.name;
+      const committed = await persistAnalysisToDatabase(extractedMeta, displayHeading, true);
       setExtractedMeta(null);
       setFile(null);
-      setNotice(`Saved ${extractedMeta.analysis.chapters.length} chapters and ${extractedMeta.analysis.dayWisePlan.length} scheduled lessons!`);
+      setSyllabusTitle('');
+      setNotice(`Saved "${displayHeading}" (${extractedMeta.analysis.chapters.length} chapters · ${extractedMeta.analysis.dayWisePlan.length} days). Previous syllabi preserved!`);
       onCommitted(committed);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save analyzed curriculum.');
@@ -651,12 +657,34 @@ export function SyllabusUploadPanel({
           </div>
         </div>
 
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">
+            Syllabus Heading / Title <span className="text-slate-400 font-normal">(shown as the section heading in Day-Wise Content)</span>
+          </label>
+          <input
+            type="text"
+            value={syllabusTitle}
+            onChange={(e) => setSyllabusTitle(e.target.value)}
+            placeholder="e.g., AI Explorer — Unit 1 Introduction & Tools (auto-filled from file name)"
+            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-[#F8FAFC]"
+          />
+          <p className="text-[11px] text-emerald-700 mt-1">
+            Previous syllabi, chapters, and day-wise lessons are always kept — uploading a new syllabus adds a separate section under this heading.
+          </p>
+        </div>
+
         <label className="block border-2 border-dashed border-slate-300 rounded-xl p-8 text-center hover:border-[#0284C7] transition-colors cursor-pointer bg-[#F8FAFC]">
           <input
             type="file"
             accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.pptx,.txt"
             onChange={(e) => {
-              setFile(e.target.files?.[0] || null);
+              const chosen = e.target.files?.[0] || null;
+              setFile(chosen);
+              if (chosen && !syllabusTitle.trim()) {
+                setSyllabusTitle(
+                  chosen.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim()
+                );
+              }
               setErrorMsg(null);
             }}
             className="sr-only"

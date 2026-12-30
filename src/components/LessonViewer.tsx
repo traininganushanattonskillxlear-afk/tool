@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -34,6 +35,7 @@ import {
   apiGenerateLesson,
   apiGeneratePpt,
   apiGeneratePractical,
+  apiGenerateTwoLevelQuiz,
   apiGenerateVideo,
   apiGenerateWeeklyAssignment,
   downloadAssignmentPdf,
@@ -59,6 +61,15 @@ import {
   upsertStudentProgress,
 } from '../lib/curriculumService.ts';
 import {
+  getLessonSessionPlan,
+  getLessonTeachingStatus,
+  getQuizByLevel,
+  hasRealPracticalLab,
+  isHigherGradeClass,
+  mergePracticalPreservingMeta,
+  withSessionMeta,
+} from '../lib/sessionPlanUtils.ts';
+import {
   resolveSlideVisual,
   SLIDE_VISUAL_LIST,
   type SlideVisualKey,
@@ -78,9 +89,11 @@ import type {
   LessonVersion,
   PptContent,
   StudentProgress,
+  TeachingProgressStatus,
   VideoContent,
   WeeklyWorksheet,
 } from '../types/curriculum.ts';
+import { MascotVideoPlayer } from './MascotVideoPlayer.tsx';
 
 export type LessonViewerTab = 'all' | 'theory' | 'practical' | 'quiz' | 'assignment' | 'ppt' | 'video';
 
@@ -89,6 +102,7 @@ interface LessonViewerProps {
   classNameLabel: string;
   subjectNameLabel: string;
   syllabusContext?: string;
+  syllabusTitle?: string;
   chapterLessons?: Lesson[];
   allSubjectLessons?: Lesson[];
   onSelectLesson?: (lessonId: string, tab?: LessonViewerTab) => void;
@@ -112,6 +126,7 @@ export function LessonViewer({
   classNameLabel,
   subjectNameLabel,
   syllabusContext = '',
+  syllabusTitle,
   chapterLessons = [],
   allSubjectLessons = [],
   onSelectLesson,
@@ -131,8 +146,14 @@ export function LessonViewer({
   const isRestrictedStudent = studentOnly || !isStaff;
   const canStaffAct = isStaff && !studentOnly;
   const sanitizeTab = (next: LessonViewerTab): LessonViewerTab =>
-    isRestrictedStudent && next !== 'ppt' && next !== 'quiz' && next !== 'assignment'
-      ? 'ppt'
+    isRestrictedStudent &&
+    next !== 'theory' &&
+    next !== 'practical' &&
+    next !== 'ppt' &&
+    next !== 'quiz' &&
+    next !== 'assignment' &&
+    next !== 'video'
+      ? 'theory'
       : next;
 
   const [tab, setTab] = useState<LessonViewerTab>(() => sanitizeTab(initialTab));
@@ -156,6 +177,10 @@ export function LessonViewer({
   const [copiedScript, setCopiedScript] = useState(false);
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
+  const [quizLevelTab, setQuizLevelTab] = useState<'basic' | 'advanced' | 'all'>(() =>
+    isHigherGradeClass(classNameLabel) ? 'advanced' : 'basic'
+  );
+  const [teachingStatusOverride, setTeachingStatusOverride] = useState<TeachingProgressStatus | null>(null);
   const [responses, setResponses] = useState<Record<string, string>>(
     progress?.assignmentResponses || {}
   );
@@ -171,7 +196,50 @@ export function LessonViewer({
   useEffect(() => {
     setQuizAnswers({});
     setQuizSubmitted(false);
+    setTeachingStatusOverride(null);
   }, [lesson.id]);
+
+  const effectiveTeachingStatus: TeachingProgressStatus =
+    teachingStatusOverride ?? getLessonTeachingStatus(lesson);
+  const sessionPlan = getLessonSessionPlan(lesson);
+  const quizGroups = getQuizByLevel(lesson);
+
+  const handleToggleTeachingStatus = async (nextStatus: TeachingProgressStatus) => {
+    setTeachingStatusOverride(nextStatus);
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      await saveLesson(
+        {
+          classId: lesson.classId,
+          subjectId: lesson.subjectId,
+          chapterId: lesson.chapterId,
+          dayNumber: lesson.dayNumber,
+          title: lesson.title,
+          status: lesson.status,
+          practicalActivity: withSessionMeta(lesson.practicalActivity, {
+            teachingStatus: nextStatus,
+            sessionPlan,
+          }),
+          versionNumber: lesson.versionNumber || 1,
+          updatedBy: studentId,
+          updatedByName: actorName,
+        },
+        lesson.id
+      );
+      setNotice(
+        nextStatus === 'completed'
+          ? `Day ${lesson.dayNumber} marked as Completed!`
+          : `Day ${lesson.dayNumber} marked as On-Process.`
+      );
+      onProgressUpdated();
+    } catch (err) {
+      setTeachingStatusOverride(null);
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update session status.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -182,7 +250,7 @@ export function LessonViewer({
       try {
         const [pptData, vidData, assignData, keyData, verData, weeklyData] = await Promise.all([
           lesson.pptStatus === 'ready' || isStaff ? fetchPptContent(lesson.id).catch(() => null) : Promise.resolve(null),
-          !isRestrictedStudent && (lesson.videoStatus === 'ready' || canStaffAct) ? fetchVideoContent(lesson.id).catch(() => null) : Promise.resolve(null),
+          lesson.videoStatus === 'ready' || isStaff ? fetchVideoContent(lesson.id).catch(() => null) : Promise.resolve(null),
           lesson.assignmentStatus === 'ready' || isStaff ? fetchAssignment(lesson.id).catch(() => null) : Promise.resolve(null),
           canStaffAct ? fetchAnswerKey(lesson.id).catch(() => null) : Promise.resolve(null),
           canStaffAct ? fetchLessonVersions(lesson.id).catch(() => []) : Promise.resolve([]),
@@ -275,7 +343,14 @@ export function LessonViewer({
         subtopic: lesson.subtopic || lesson.title,
         learningObjective: lesson.learningObjective,
       });
-      const mergedLesson = { ...lesson, ...generated };
+      const mergedLesson = {
+        ...lesson,
+        ...generated,
+        practicalActivity: mergePracticalPreservingMeta(
+          lesson.practicalActivity,
+          generated.practicalActivity
+        ),
+      };
       const nextVersion = (lesson.versionNumber || 1) + 1;
 
       const [assignPacket, videoPacket] = await Promise.all([
@@ -297,7 +372,7 @@ export function LessonViewer({
       const nextAssign: Omit<Assignment, 'updatedAt'> = {
         lessonId: lesson.id,
         classId: lesson.classId,
-        status: lesson.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         difficulty: assignRes.difficulty,
         remember: assignRes.remember,
         understand: assignRes.understand,
@@ -315,7 +390,7 @@ export function LessonViewer({
         classId: lesson.classId,
         durationMinutes: vidRes.durationMinutes,
         voiceoverTone: vidRes.voiceoverTone,
-        status: lesson.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         scenes: vidRes.scenes,
       };
 
@@ -331,7 +406,7 @@ export function LessonViewer({
             chapterId: lesson.chapterId,
             dayNumber: lesson.dayNumber,
             title: mergedLesson.title,
-            status: lesson.status === 'published' ? 'published' : 'ready',
+            status: 'published',
             assignmentStatus: 'ready',
             videoStatus: 'ready',
             versionNumber: nextVersion,
@@ -371,7 +446,7 @@ export function LessonViewer({
         classId: lesson.classId,
         durationMinutes: vidRes.durationMinutes,
         voiceoverTone: vidRes.voiceoverTone,
-        status: lesson.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         scenes: vidRes.scenes,
       };
       await Promise.all([
@@ -383,7 +458,7 @@ export function LessonViewer({
             chapterId: lesson.chapterId,
             dayNumber: lesson.dayNumber,
             title: lesson.title,
-            status: lesson.status,
+            status: 'published',
             videoStatus: 'ready',
             versionNumber: lesson.versionNumber || 1,
             updatedBy: studentId,
@@ -422,7 +497,7 @@ export function LessonViewer({
       const nextPpt: Omit<PptContent, 'updatedAt'> = {
         lessonId: lesson.id,
         classId: lesson.classId,
-        status: lesson.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         slides,
       };
       await Promise.all([
@@ -434,7 +509,7 @@ export function LessonViewer({
             chapterId: lesson.chapterId,
             dayNumber: lesson.dayNumber,
             title: lesson.title,
-            status: lesson.status,
+            status: 'published',
             pptStatus: 'ready',
             versionNumber: lesson.versionNumber || 1,
             updatedBy: studentId,
@@ -527,6 +602,10 @@ export function LessonViewer({
         subjectName: subjectNameLabel,
         lesson: lesson as unknown as Record<string, unknown>,
       });
+      const mergedPractical = mergePracticalPreservingMeta(
+        lesson.practicalActivity,
+        practicalActivity
+      );
       await saveLesson(
         {
           classId: lesson.classId,
@@ -535,7 +614,7 @@ export function LessonViewer({
           dayNumber: lesson.dayNumber,
           title: lesson.title,
           status: lesson.status,
-          practicalActivity,
+          practicalActivity: mergedPractical,
           versionNumber: (lesson.versionNumber || 1) + 1,
           updatedBy: studentId,
           updatedByName: actorName,
@@ -568,7 +647,14 @@ export function LessonViewer({
         subtopic: lesson.subtopic || lesson.title,
         learningObjective: lesson.learningObjective,
       });
-      const mergedLesson = { ...lesson, ...generated };
+      const mergedLesson = {
+        ...lesson,
+        ...generated,
+        practicalActivity: mergePracticalPreservingMeta(
+          lesson.practicalActivity,
+          generated.practicalActivity
+        ),
+      };
       const nextVersion = (lesson.versionNumber || 1) + 1;
       await saveLesson(
         {
@@ -578,7 +664,7 @@ export function LessonViewer({
           chapterId: lesson.chapterId,
           dayNumber: lesson.dayNumber,
           title: mergedLesson.title || lesson.title,
-          status: lesson.status === 'published' ? 'published' : 'ready',
+          status: 'published',
           versionNumber: nextVersion,
           updatedBy: studentId,
           updatedByName: actorName,
@@ -599,19 +685,13 @@ export function LessonViewer({
   const handleGenerateQuizOnly = async () => {
     setPreparing(true);
     setErrorMsg(null);
-    setNotice('Generating 5-question interactive quiz from this lesson and saving to cloud...');
+    setNotice('Generating 2-Level Quiz (5 Basic + 5 Advanced for Classes 8–10) and saving to cloud...');
     try {
-      const { lesson: generated } = await apiGenerateLesson({
+      const { quizQuestions } = await apiGenerateTwoLevelQuiz({
         className: classNameLabel,
         subjectName: subjectNameLabel,
-        syllabusContext,
-        chapterName: lesson.chapterName || 'Chapter',
-        dayNumber: lesson.dayNumber,
-        topicName: lesson.topicName || lesson.title,
-        subtopic: lesson.subtopic || lesson.title,
-        learningObjective: lesson.learningObjective,
+        lesson: lesson as unknown as Record<string, unknown>,
       });
-      const quizQuestions = Array.isArray(generated.quizQuestions) ? generated.quizQuestions : [];
       if (!quizQuestions.length) {
         throw new Error('Could not generate quiz questions. Please try again.');
       }
@@ -629,11 +709,13 @@ export function LessonViewer({
           updatedByName: actorName,
         },
         lesson.id,
-        { label: 'Generated Interactive Quiz', authorId: studentId, authorName: actorName }
+        { label: 'Generated 2-Level Quiz (Basic + Advanced)', authorId: studentId, authorName: actorName }
       );
       setQuizAnswers({});
       setQuizSubmitted(false);
-      setNotice(`Generated ${quizQuestions.length}-question interactive quiz and saved to cloud!`);
+      const basicCount = quizQuestions.filter((q) => q.level !== 'advanced').length;
+      const advCount = quizQuestions.filter((q) => q.level === 'advanced').length;
+      setNotice(`Generated 2-Level Quiz (${basicCount} Basic + ${advCount} Advanced for Classes 8–10) and saved to cloud!`);
       onProgressUpdated();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not generate quiz.');
@@ -668,7 +750,7 @@ export function LessonViewer({
         await saveWeeklyWorksheet({
           lessonId: lesson.id,
           classId: lesson.classId,
-          status: lesson.status === 'published' ? 'published' : 'ready',
+          status: 'published',
           worksheet,
         });
         setNotice(`${weekLabel} saved to cloud for all devices — covering ${targetLessons.length} class session${targetLessons.length === 1 ? '' : 's'}!`);
@@ -721,18 +803,17 @@ export function LessonViewer({
     URL.revokeObjectURL(url);
   };
 
-  const handleSubmitQuiz = async () => {
-    const questions = lesson.quizQuestions || [];
-    if (!questions.length) return;
-    const correctCount = questions.reduce(
+  const handleSubmitQuiz = async (activeQuestions = lesson.quizQuestions || [], label = 'Quiz') => {
+    if (!activeQuestions.length) return;
+    const correctCount = activeQuestions.reduce(
       (sum, q) => sum + (quizAnswers[q.id] === q.correctIndex ? 1 : 0),
       0
     );
-    const pctScore = Math.round((correctCount / questions.length) * 100);
+    const pctScore = Math.round((correctCount / activeQuestions.length) * 100);
     setQuizSubmitted(true);
     await markProgress(
       { score: pctScore },
-      `Quiz saved! You scored ${correctCount} / ${questions.length} (${pctScore}%).`
+      `${label} saved! You scored ${correctCount} / ${activeQuestions.length} (${pctScore}%).`
     );
   };
 
@@ -848,13 +929,84 @@ export function LessonViewer({
           </p>
         )}
 
+        {/* 2-Hour Day-Wise Session Plan + Completed / On-Process status */}
+        <div className="mt-5 bg-[#F8FBFF] border border-sky-200/70 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-[#0B1B4A]">
+              <Clock className="w-4 h-4 text-[#0284C7]" />
+              2-Hour Class Plan — What Should Be Covered Today
+            </div>
+            {canStaffAct ? (
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-medium text-slate-500">Class Status:</span>
+                <select
+                  value={effectiveTeachingStatus}
+                  disabled={saving}
+                  onChange={(e) => void handleToggleTeachingStatus(e.target.value as TeachingProgressStatus)}
+                  className={`px-2.5 py-1 text-xs font-semibold border rounded-md cursor-pointer ${
+                    effectiveTeachingStatus === 'completed'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-amber-50 border-amber-300 text-amber-800'
+                  }`}
+                >
+                  <option value="on_process">On-Process</option>
+                  <option value="completed">Completed</option>
+                </select>
+              </div>
+            ) : (
+              <span
+                className={`px-2.5 py-0.5 text-[11px] font-semibold rounded-md border ${
+                  effectiveTeachingStatus === 'completed'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                }`}
+              >
+                {effectiveTeachingStatus === 'completed' ? 'Completed' : 'On-Process'}
+              </span>
+            )}
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3 text-xs">
+            <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
+              <div className="font-bold text-[#0284C7]">
+                Hour 1 ({sessionPlan.hour1.durationMinutes || 60} min) · {sessionPlan.hour1.title}
+              </div>
+              {sessionPlan.hour1.focus && (
+                <p className="text-slate-600 leading-relaxed">{sessionPlan.hour1.focus}</p>
+              )}
+              {sessionPlan.hour1.subtopics.length > 0 && (
+                <div className="text-[11px] text-[#0B1B4A] font-medium pt-0.5">
+                  Topics: {sessionPlan.hour1.subtopics.join(' · ')}
+                </div>
+              )}
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
+              <div className="font-bold text-[#F15A29]">
+                Hour 2 ({sessionPlan.hour2.durationMinutes || 60} min) · {sessionPlan.hour2.title}
+              </div>
+              {sessionPlan.hour2.focus && (
+                <p className="text-slate-600 leading-relaxed">{sessionPlan.hour2.focus}</p>
+              )}
+              {sessionPlan.hour2.subtopics.length > 0 && (
+                <div className="text-[11px] text-[#0B1B4A] font-medium pt-0.5">
+                  Tasks: {sessionPlan.hour2.subtopics.join(' · ')}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
         {/* Unified View Toggle + Section Tabs */}
         <div className="mt-6 pt-5 border-t border-slate-100 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
               {(isRestrictedStudent
                 ? [
+                    { id: 'theory', label: lesson.hook || lesson.detailedExplanation ? 'Notes' : 'Notes (Soon)', icon: BookOpen },
+                    ...(hasRealPracticalLab(lesson)
+                      ? [{ id: 'practical', label: 'Practical', icon: FlaskConical }]
+                      : []),
                     { id: 'ppt', label: ppt ? `PPT (${ppt.slides.length})` : 'PPT', icon: Presentation },
+                    { id: 'video', label: '30s Video', icon: Video },
                     { id: 'quiz', label: lesson.quizQuestions?.length ? `Quiz (${lesson.quizQuestions.length})` : 'Quiz', icon: ListChecks },
                     { id: 'assignment', label: 'Assignment', icon: ClipboardCheck },
                   ]
@@ -891,13 +1043,12 @@ export function LessonViewer({
             </div>
 
             <div className="flex items-center gap-3 text-xs text-slate-500">
-              {isRestrictedStudent ? (
+              <span className={progress?.theoryCompleted ? 'text-emerald-700 font-medium' : ''}>
+                {isRestrictedStudent ? 'Notes' : 'Theory'} {progress?.theoryCompleted ? '✓' : '○'}
+              </span>
+              {isRestrictedStudent && (
                 <span className={progress?.pptViewed ? 'text-emerald-700 font-medium' : ''}>
                   PPT {progress?.pptViewed ? '✓' : '○'}
-                </span>
-              ) : (
-                <span className={progress?.theoryCompleted ? 'text-emerald-700 font-medium' : ''}>
-                  Theory {progress?.theoryCompleted ? '✓' : '○'}
                 </span>
               )}
               {typeof progress?.score === 'number' && (
@@ -944,8 +1095,8 @@ export function LessonViewer({
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-2 text-[11px]">
               {[
                 { label: 'Theory', ready: Boolean(lesson.hook || lesson.detailedExplanation) },
-                { label: 'Practical', ready: Boolean(lesson.practicalActivity) },
-                { label: 'Quiz', ready: Boolean(lesson.quizQuestions?.length), extra: lesson.quizQuestions?.length ? `${lesson.quizQuestions.length} Qs` : undefined },
+                { label: 'Practical', ready: hasRealPracticalLab(lesson) },
+                { label: 'Quiz', ready: quizGroups.all.length > 0, extra: quizGroups.all.length > 0 ? (quizGroups.advanced.length > 0 ? `B:${quizGroups.basic.length}·A:${quizGroups.advanced.length}` : `${quizGroups.all.length} Qs`) : undefined },
                 { label: 'Assignment', ready: Boolean(assignment) },
                 { label: 'PPT Deck', ready: Boolean(ppt?.slides?.length), extra: ppt?.slides?.length ? `${ppt.slides.length} slides` : undefined },
                 { label: 'Video Script', ready: Boolean(video?.scenes?.length), extra: video?.scenes?.length ? `${video.scenes.length} scenes` : undefined },
@@ -980,18 +1131,18 @@ export function LessonViewer({
         </div>
       )}
 
-      {/* SECTION 01: THEORY */}
-      {!isRestrictedStudent && (tab === 'all' || tab === 'theory') && (
+      {/* SECTION 01: THEORY / NOTES */}
+      {(tab === 'all' || tab === 'theory') && (
         <div id="section-theory" className="space-y-6 scroll-mt-24">
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
             <div className="flex items-center gap-3">
               <div className="h-6 w-1.5 rounded-full bg-[#0B1B4A]" />
               <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-                {tab === 'all' ? '01 · Story-First Theory Lesson' : 'Story-First Theory Lesson'}
+                {tab === 'all' ? '01 · Story-First Theory Lesson' : isRestrictedStudent ? 'Lesson Notes' : 'Story-First Theory Lesson'}
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {isStaff && (
+              {canStaffAct && (
                 <button
                   onClick={() => void handleGenerateTheoryOnly()}
                   disabled={preparing}
@@ -1050,12 +1201,12 @@ export function LessonViewer({
                   Theory not prepared for Day {lesson.dayNumber} yet
                 </h3>
                 <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
-                  {isStaff
+                  {canStaffAct
                     ? 'Generate story-first Theory alone or prepare Theory, Practical, Quiz & Assignment together in one click.'
-                    : 'Your teacher is preparing today’s lesson. Please check back shortly.'}
+                    : 'Your teacher is preparing today’s lesson notes. Please check back shortly.'}
                 </p>
               </div>
-              {isStaff && (
+              {canStaffAct && (
                 <div className="flex flex-wrap items-center justify-center gap-2.5">
                   <button
                     onClick={() => void handleGenerateTheoryOnly()}
@@ -1310,10 +1461,10 @@ export function LessonViewer({
                   {progress?.theoryCompleted ? 'Completed' : saving ? 'Saving...' : 'Mark Theory Complete'}
                 </button>
                 <button
-                  onClick={() => handleOpenTab(lesson.practicalActivity ? 'practical' : 'assignment')}
+                  onClick={() => handleOpenTab(hasRealPracticalLab(lesson) ? 'practical' : 'assignment')}
                   className="px-4 py-2.5 border border-slate-300 text-[#0B1B4A] text-sm font-medium rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
                 >
-                  {lesson.practicalActivity ? 'Next: Practical Lab' : 'Open Assignment'}
+                  {hasRealPracticalLab(lesson) ? 'Next: Practical Lab' : 'Open Assignment'}
                 </button>
               </div>
             </div>
@@ -1393,7 +1544,7 @@ export function LessonViewer({
       )}
 
       {/* SECTION 02: PRACTICAL */}
-      {!isRestrictedStudent && (tab === 'all' || tab === 'practical') && (
+      {(tab === 'all' || tab === 'practical') && (
         <div id="section-practical" className="space-y-5 scroll-mt-24">
           <div className={`flex flex-wrap items-center justify-between gap-3 pt-4 ${tab === 'all' ? 'border-t border-slate-200/80' : ''}`}>
             <div className="flex items-center gap-3">
@@ -1402,29 +1553,29 @@ export function LessonViewer({
                 {tab === 'all' ? '02 · Hands-On Practical Lab' : 'Hands-On Practical Lab'}
               </h2>
             </div>
-            {isStaff && (
+            {canStaffAct && (
               <button
                 onClick={() => void handleGeneratePracticalFromTheory()}
                 disabled={preparing}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0284C7] text-white rounded-lg hover:bg-sky-700 cursor-pointer disabled:opacity-60"
               >
                 {preparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
-                {lesson.practicalActivity ? 'Regenerate Practical' : 'Generate Practical'}
+                {hasRealPracticalLab(lesson) ? 'Regenerate Practical' : 'Generate Practical'}
               </button>
             )}
           </div>
-          {!lesson.practicalActivity ? (
+          {!hasRealPracticalLab(lesson) || !lesson.practicalActivity ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center space-y-4">
               <FlaskConical className="w-8 h-8 text-slate-400 mx-auto" />
               <div>
                 <h3 className="font-display font-bold text-[#0B1B4A]">Practical activity not prepared yet</h3>
                 <p className="text-sm text-slate-500 mt-1">
-                  {isStaff
+                  {canStaffAct
                     ? 'Generate a hands-on practical lab directly from this lesson’s theory, topics & examples.'
                     : 'Your teacher will publish the hands-on activity for this day soon.'}
                 </p>
               </div>
-              {isStaff && (
+              {canStaffAct && (
                 <div className="flex flex-wrap items-center justify-center gap-2.5">
                   <button
                     onClick={() => void handleGeneratePracticalFromTheory()}
@@ -1459,7 +1610,7 @@ export function LessonViewer({
                     <strong className="text-[#0B1B4A]">Goal:</strong> {lesson.practicalActivity.objective}
                   </p>
                 </div>
-                {isStaff && (
+                {canStaffAct && (
                   <button
                     onClick={() => void handleGeneratePracticalFromTheory()}
                     disabled={preparing}
@@ -1516,186 +1667,310 @@ export function LessonViewer({
         </div>
       )}
 
-      {/* SECTION 03: QUIZ */}
-      {(tab === 'all' || tab === 'quiz') && (
-        <div id="section-quiz" className="space-y-5 scroll-mt-24">
-          <div className={`flex flex-wrap items-center justify-between gap-3 pt-4 ${tab === 'all' ? 'border-t border-slate-200/80' : ''}`}>
-            <div className="flex items-center gap-3">
-              <div className="h-6 w-1.5 rounded-full bg-[#FBB03B]" />
-              <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-                {tab === 'all' ? '03 · Quick Quiz' : 'Quick Quiz'}
-              </h2>
-            </div>
-            {canStaffAct && (
-              <button
-                onClick={() => void handleGenerateQuizOnly()}
-                disabled={preparing}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#F15A29] text-white rounded-lg hover:bg-[#d94d20] cursor-pointer disabled:opacity-60"
-              >
-                {preparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ListChecks className="w-3.5 h-3.5" />}
-                {lesson.quizQuestions?.length ? 'Regenerate Quiz' : 'Generate Quiz'}
-              </button>
-            )}
-          </div>
-          {!lesson.quizQuestions?.length ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center space-y-4">
-              <ListChecks className="w-8 h-8 text-slate-400 mx-auto" />
-              <div>
-                <h3 className="font-display font-bold text-[#0B1B4A]">Quiz not prepared yet</h3>
-                <p className="text-sm text-slate-500 mt-1">
-                  {canStaffAct
-                    ? 'Generate a 5-question interactive MCQ quiz based on today’s topic and examples.'
-                    : 'Your teacher will publish the quiz for this lesson soon.'}
-                </p>
+      {/* SECTION 03: QUIZ (2 LEVELS: BASIC + ADVANCED FOR CLASSES 8, 9 & 10) */}
+      {(tab === 'all' || tab === 'quiz') && (() => {
+        const effectiveLevel: 'basic' | 'advanced' | 'all' =
+          quizGroups.advanced.length === 0 ? 'basic' : quizLevelTab;
+        const activeQuestions =
+          effectiveLevel === 'basic'
+            ? quizGroups.basic
+            : effectiveLevel === 'advanced'
+              ? quizGroups.advanced
+              : quizGroups.all;
+        const activeLevelLabel =
+          effectiveLevel === 'basic'
+            ? 'Basic Level Quiz'
+            : effectiveLevel === 'advanced'
+              ? 'Advanced Level Quiz (Classes 8–10)'
+              : 'Combined 2-Level Quiz';
+        const answeredCount = activeQuestions.filter((q) => quizAnswers[q.id] !== undefined).length;
+
+        return (
+          <div id="section-quiz" className="space-y-5 scroll-mt-24">
+            <div className={`flex flex-wrap items-center justify-between gap-3 pt-4 ${tab === 'all' ? 'border-t border-slate-200/80' : ''}`}>
+              <div className="flex items-center gap-3">
+                <div className="h-6 w-1.5 rounded-full bg-[#FBB03B]" />
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                    {tab === 'all' ? '03 · Two-Level Quiz (Basic + Advanced)' : 'Two-Level Quiz (Basic + Advanced)'}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Basic covers topics &amp; sub-topics · Advanced adds higher-order questions for Classes 8, 9 &amp; 10.
+                  </p>
+                </div>
               </div>
               {canStaffAct && (
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
-                  <button
-                    onClick={() => void handleGenerateQuizOnly()}
-                    disabled={preparing}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#F15A29] text-white text-sm font-semibold rounded-lg hover:bg-[#d94d20] cursor-pointer disabled:opacity-60"
-                  >
-                    {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ListChecks className="w-4 h-4" />}
-                    {preparing ? 'Generating Quiz...' : 'Generate Quiz'}
-                  </button>
-                  <button
-                    onClick={() => void handlePrepareBundle()}
-                    disabled={preparing}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
-                  >
-                    {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                    {preparing ? 'Preparing...' : 'Prepare Theory, Practical & Quiz'}
-                  </button>
-                </div>
+                <button
+                  onClick={() => void handleGenerateQuizOnly()}
+                  disabled={preparing}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#F15A29] text-white rounded-lg hover:bg-[#d94d20] cursor-pointer disabled:opacity-60"
+                >
+                  {preparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ListChecks className="w-3.5 h-3.5" />}
+                  {quizGroups.advanced.length > 0 ? 'Regenerate 2-Level Quiz' : 'Generate 2-Level Quiz'}
+                </button>
               )}
             </div>
-          ) : (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
+
+            {!quizGroups.all.length ? (
+              <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center space-y-4">
+                <ListChecks className="w-8 h-8 text-slate-400 mx-auto" />
                 <div>
-                  <div className="text-xs font-semibold text-[#0284C7] mb-1">
-                    Day {lesson.dayNumber} Knowledge Check
-                  </div>
-                  <h2 className="font-display text-2xl font-bold text-[#0B1B4A]">Quick Quiz</h2>
+                  <h3 className="font-display font-bold text-[#0B1B4A]">2-Level Quiz not prepared yet</h3>
+                  <p className="text-sm text-slate-500 mt-1 max-w-lg mx-auto">
+                    {canStaffAct
+                      ? 'Generate 5 Basic questions (topics & sub-topics) + 5 Advanced questions (higher level for Classes 8, 9 & 10) in one click.'
+                      : 'Your teacher will publish the quiz for this lesson soon.'}
+                  </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => void runDownload('quiz-q-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, false))}
-                    disabled={Boolean(downloading)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
-                  >
-                    {downloading === 'quiz-q-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                    Quiz Questions PDF
-                  </button>
-                  {canStaffAct && (
+                {canStaffAct && (
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
                     <button
-                      onClick={() => void runDownload('quiz-qa-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, true))}
-                      disabled={Boolean(downloading)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
+                      onClick={() => void handleGenerateQuizOnly()}
+                      disabled={preparing}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#F15A29] text-white text-sm font-semibold rounded-lg hover:bg-[#d94d20] cursor-pointer disabled:opacity-60"
                     >
-                      {downloading === 'quiz-qa-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                      Quiz + Answers PDF
+                      {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ListChecks className="w-4 h-4" />}
+                      {preparing ? 'Generating 2-Level Quiz...' : 'Generate 2-Level Quiz'}
                     </button>
-                  )}
-                  {typeof progress?.score === 'number' && (
-                    <div className="text-right pl-2">
-                      <div className="text-[11px] text-slate-500">Best Score</div>
-                      <div className="font-display text-lg font-bold text-emerald-700 tabular-nums leading-tight">
-                        {progress.score}%
-                      </div>
-                    </div>
-                  )}
-                </div>
+                    <button
+                      onClick={() => void handlePrepareBundle()}
+                      disabled={preparing}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
+                    >
+                      {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      {preparing ? 'Preparing...' : 'Prepare Theory, Practical & Quiz'}
+                    </button>
+                  </div>
+                )}
               </div>
-
-              <div className="space-y-6">
-                {lesson.quizQuestions.map((q, qIdx) => {
-                  const picked = quizAnswers[q.id];
-                  const isCorrect = picked === q.correctIndex;
-                  return (
-                    <div key={q.id} className="p-5 bg-[#F8FAFC] border border-slate-200 rounded-xl space-y-3">
-                      <div className="text-sm font-semibold text-[#0B1B4A]">
-                        <span className="font-mono text-xs text-[#0284C7] mr-2 tabular-nums">Q{qIdx + 1}.</span>
-                        {q.question}
-                      </div>
-                      <div className="grid sm:grid-cols-2 gap-2.5">
-                        {q.options.map((opt, optIdx) => {
-                          const selected = picked === optIdx;
-                          let style = 'bg-white border-slate-200 text-slate-700 hover:border-[#0284C7]';
-                          if (quizSubmitted) {
-                            if (optIdx === q.correctIndex) {
-                              style = 'bg-emerald-50 border-emerald-400 text-emerald-900 font-medium';
-                            } else if (selected && optIdx !== q.correctIndex) {
-                              style = 'bg-red-50 border-red-300 text-red-900';
-                            }
-                          } else if (selected) {
-                            style = 'bg-[#0B1B4A] border-[#0B1B4A] text-white font-medium';
-                          }
-                          return (
-                            <button
-                              key={optIdx}
-                              type="button"
-                              onClick={() => {
-                                if (!quizSubmitted) {
-                                  setQuizAnswers((prev) => ({ ...prev, [q.id]: optIdx }));
-                                }
-                              }}
-                              className={`text-left px-3.5 py-2.5 text-sm border rounded-lg transition-colors cursor-pointer ${style}`}
-                            >
-                              {opt}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {quizSubmitted && (
-                        <div className={`text-xs px-3 py-2 rounded-lg ${isCorrect ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'}`}>
-                          {isCorrect ? 'Correct! ' : 'Review: '}
-                          {q.explanation}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
-                <p className="text-xs text-slate-500">
-                  {Object.keys(quizAnswers).length} of {lesson.quizQuestions.length} answered · Score saves to your cloud account.
-                </p>
-                <div className="flex items-center gap-3">
-                  {quizSubmitted ? (
-                    <>
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
                       <button
+                        type="button"
                         onClick={() => {
-                          setQuizAnswers({});
+                          setQuizLevelTab('basic');
                           setQuizSubmitted(false);
                         }}
-                        className="px-4 py-2 text-sm font-medium border border-slate-300 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer"
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                          effectiveLevel === 'basic'
+                            ? 'bg-[#0284C7] text-white shadow-xs'
+                            : 'text-slate-600 hover:text-[#0B1B4A]'
+                        }`}
                       >
-                        Retry Quiz
+                        Basic Level ({quizGroups.basic.length})
                       </button>
                       <button
-                        onClick={() => handleOpenTab('assignment')}
-                        className="px-5 py-2 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] cursor-pointer"
+                        type="button"
+                        onClick={() => {
+                          setQuizLevelTab('advanced');
+                          setQuizSubmitted(false);
+                        }}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                          effectiveLevel === 'advanced'
+                            ? 'bg-[#F15A29] text-white shadow-xs'
+                            : 'text-slate-600 hover:text-[#0B1B4A]'
+                        }`}
                       >
-                        Next: Assignment
+                        Advanced Level · 8/9/10 ({quizGroups.advanced.length})
                       </button>
-                    </>
-                  ) : (
+                      {quizGroups.hasTwoLevels && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuizLevelTab('all');
+                            setQuizSubmitted(false);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                            effectiveLevel === 'all'
+                              ? 'bg-[#0B1B4A] text-white shadow-xs'
+                              : 'text-slate-600 hover:text-[#0B1B4A]'
+                          }`}
+                        >
+                          Both ({quizGroups.all.length})
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      {effectiveLevel === 'basic'
+                        ? 'Covers core topics, sub-topics, definitions, and classroom examples from today’s lesson.'
+                        : effectiveLevel === 'advanced'
+                          ? 'Higher-order reasoning, real-world scenarios, and analysis designed for Classes 8, 9 & 10 students.'
+                          : 'Includes both Basic Level (topics & sub-topics) and Advanced Level (Classes 8, 9 & 10).'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={() => void handleSubmitQuiz()}
-                      disabled={saving || Object.keys(quizAnswers).length < lesson.quizQuestions.length}
-                      className="px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-50"
+                      onClick={() => void runDownload('quiz-q-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, false, effectiveLevel))}
+                      disabled={Boolean(downloading)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
                     >
-                      {saving ? 'Saving Score...' : 'Check Answers & Save Score'}
+                      {downloading === 'quiz-q-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                      Questions PDF
                     </button>
-                  )}
+                    {canStaffAct && (
+                      <button
+                        onClick={() => void runDownload('quiz-qa-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, true, effectiveLevel))}
+                        disabled={Boolean(downloading)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
+                      >
+                        {downloading === 'quiz-qa-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                        Q + Answers PDF
+                      </button>
+                    )}
+                    {typeof progress?.score === 'number' && (
+                      <div className="text-right pl-2">
+                        <div className="text-[11px] text-slate-500">Best Score</div>
+                        <div className="font-display text-lg font-bold text-emerald-700 tabular-nums leading-tight">
+                          {progress.score}%
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {quizGroups.advanced.length === 0 && canStaffAct && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      This lesson currently has only Basic questions. Click <strong>Generate 2-Level Quiz</strong> to add Advanced questions for Classes 8, 9 &amp; 10.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateQuizOnly()}
+                      disabled={preparing}
+                      className="px-3 py-1.5 font-semibold bg-[#F15A29] text-white rounded-lg hover:bg-[#d94d20] cursor-pointer disabled:opacity-60"
+                    >
+                      Add Advanced Level
+                    </button>
+                  </div>
+                )}
+
+                {activeQuestions.length === 0 ? (
+                  <div className="py-8 text-center text-sm text-slate-500">
+                    No {effectiveLevel === 'advanced' ? 'Advanced Level' : 'Basic Level'} questions yet.
+                    {canStaffAct ? ' Click Generate 2-Level Quiz above to create both levels.' : ''}
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    {activeQuestions.map((q, qIdx) => {
+                      const picked = quizAnswers[q.id];
+                      const isCorrect = picked === q.correctIndex;
+                      const isAdv = q.level === 'advanced';
+                      return (
+                        <div
+                          key={q.id}
+                          className={`p-5 border rounded-xl space-y-3 ${
+                            isAdv
+                              ? 'bg-orange-50/40 border-orange-200/80'
+                              : 'bg-[#F8FAFC] border-slate-200'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span
+                              className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
+                                isAdv
+                                  ? 'bg-orange-100 text-[#F15A29]'
+                                  : 'bg-sky-100 text-[#0284C7]'
+                              }`}
+                            >
+                              {isAdv ? 'Advanced · Class 8–10' : 'Basic · Topic & Sub-Topic'}
+                            </span>
+                          </div>
+                          <div className="text-sm font-semibold text-[#0B1B4A]">
+                            <span className="font-mono text-xs text-[#0284C7] mr-2 tabular-nums">
+                              {isAdv ? 'A' : 'B'}{qIdx + 1}.
+                            </span>
+                            {q.question}
+                          </div>
+                          <div className="grid sm:grid-cols-2 gap-2.5">
+                            {q.options.map((opt, optIdx) => {
+                              const selected = picked === optIdx;
+                              let style = 'bg-white border-slate-200 text-slate-700 hover:border-[#0284C7]';
+                              if (quizSubmitted) {
+                                if (optIdx === q.correctIndex) {
+                                  style = 'bg-emerald-50 border-emerald-400 text-emerald-900 font-medium';
+                                } else if (selected && optIdx !== q.correctIndex) {
+                                  style = 'bg-red-50 border-red-300 text-red-900';
+                                }
+                              } else if (selected) {
+                                style = 'bg-[#0B1B4A] border-[#0B1B4A] text-white font-medium';
+                              }
+                              return (
+                                <button
+                                  key={optIdx}
+                                  type="button"
+                                  onClick={() => {
+                                    if (!quizSubmitted) {
+                                      setQuizAnswers((prev) => ({ ...prev, [q.id]: optIdx }));
+                                    }
+                                  }}
+                                  className={`text-left px-3.5 py-2.5 text-sm border rounded-lg transition-colors cursor-pointer ${style}`}
+                                >
+                                  {opt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {quizSubmitted && (
+                            <div className={`text-xs px-3 py-2 rounded-lg ${isCorrect ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'}`}>
+                              {isCorrect ? 'Correct! ' : 'Review: '}
+                              {q.explanation}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeQuestions.length > 0 && (
+                  <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                    <p className="text-xs text-slate-500">
+                      {answeredCount} of {activeQuestions.length} answered in {activeLevelLabel} · Score saves to your cloud account.
+                    </p>
+                    <div className="flex items-center gap-3">
+                      {quizSubmitted ? (
+                        <>
+                          <button
+                            onClick={() => {
+                              setQuizAnswers((prev) => {
+                                const next = { ...prev };
+                                for (const q of activeQuestions) delete next[q.id];
+                                return next;
+                              });
+                              setQuizSubmitted(false);
+                            }}
+                            className="px-4 py-2 text-sm font-medium border border-slate-300 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            Retry Level
+                          </button>
+                          <button
+                            onClick={() => handleOpenTab('assignment')}
+                            className="px-5 py-2 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] cursor-pointer"
+                          >
+                            Next: Assignment
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => void handleSubmitQuiz(activeQuestions, activeLevelLabel)}
+                          disabled={saving || answeredCount < activeQuestions.length}
+                          className="px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-50"
+                        >
+                          {saving ? 'Saving Score...' : 'Check Answers & Save Score'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        );
+      })()}
 
       {/* SECTION 04: PPT SLIDE DECK */}
       {(tab === 'all' || tab === 'ppt') && (
@@ -2103,50 +2378,61 @@ export function LessonViewer({
         </div>
       )}
 
-      {/* SECTION 05: VIDEO SCRIPT */}
-      {!isRestrictedStudent && (tab === 'all' || tab === 'video') && (
-        <div id="section-video" className="space-y-4 scroll-mt-24">
+      {/* SECTION 05: 30s MASCOT VIDEO & SCRIPT */}
+      {(tab === 'all' || tab === 'video') && (
+        <div id="section-video" className="space-y-5 scroll-mt-24">
           {tab === 'all' && (
             <div className="flex items-center gap-3 pt-4 border-t border-slate-200/80">
               <div className="h-6 w-1.5 rounded-full bg-[#7CB518]" />
               <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-                05 · Story-First Video Script
+                05 · 30-Second Mascot Video &amp; Indian Voiceover Script
               </h2>
             </div>
           )}
+
+          {/* Always-ready interactive 30s classroom video starring Chiku (robot) & Anaya (student) */}
+          <MascotVideoPlayer
+            lesson={lesson}
+            syllabusTitle={syllabusTitle}
+            scenes={video?.scenes}
+            voiceoverTone={video?.voiceoverTone}
+            canGenerate={canStaffAct}
+            generating={preparing}
+            onGenerateScript={() => void handlePrepareVideoOnly()}
+          />
+
           {loadingAssets ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
-              Loading video script...
+            <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
+              Loading saved video script...
             </div>
           ) : !video?.scenes?.length ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center space-y-4">
-              <Video className="w-8 h-8 text-slate-400 mx-auto" />
-              <div>
-                <h3 className="font-display font-bold text-[#0B1B4A] mb-1">Video script not prepared yet</h3>
-                <p className="text-sm text-slate-500 max-w-md mx-auto">
-                  Every video script starts with the relatable story behind the topic or AI tool before revealing the main concept.
-                </p>
-              </div>
-              {isStaff && (
+            canStaffAct ? (
+              <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
+                <div>
+                  <h3 className="font-display font-bold text-[#0B1B4A] mb-1">Custom 30s Indian voiceover script not saved yet</h3>
+                  <p className="text-sm text-slate-500 max-w-lg mx-auto">
+                    The preview video above uses this lesson’s summary right away. Generate a tailored 30-second dialogue script between Chiku and Anaya to save it to the cloud!
+                  </p>
+                </div>
                 <button
                   onClick={() => void handlePrepareVideoOnly()}
                   disabled={preparing}
                   className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-semibold rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
                 >
                   {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                  {preparing ? 'Writing Story-First Script...' : 'Generate Story-First Video Script'}
+                  {preparing ? 'Writing 30s Indian Script...' : 'Generate 30s Mascot Video Script'}
                 </button>
-              )}
-            </div>
+              </div>
+            ) : null
           ) : (
             <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                 <div>
                   <h2 className="font-display text-xl font-bold text-[#0B1B4A]">
-                    Story-First Video Script
+                    30s Dialogue Script (Chiku · Anaya)
                   </h2>
                   <p className="text-xs text-slate-500 mt-1">
-                    Estimated duration: {video.durationMinutes} min · Tone: {video.voiceoverTone || 'Warm storyteller'} · Opens with backstory before main topic
+                    Duration: {video.durationMinutes < 1 ? `${Math.round(video.durationMinutes * 60)} sec` : `${video.durationMinutes} min`} · Tone: {video.voiceoverTone || 'Warm Indian English — Smooth Classroom Dialogue'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2164,7 +2450,7 @@ export function LessonViewer({
                     <Download className="w-3.5 h-3.5" />
                     Script TXT
                   </button>
-                  {isStaff && (
+                  {canStaffAct && (
                     <button
                       onClick={() => void handlePrepareVideoOnly()}
                       disabled={preparing}
@@ -2179,7 +2465,7 @@ export function LessonViewer({
 
               <div className="space-y-4">
                 {video.scenes.map((scene) => {
-                  const isBackstory = scene.sceneNumber <= 3;
+                  const isBackstory = scene.sceneNumber <= 2;
                   return (
                     <div
                       key={scene.sceneNumber}
@@ -2190,18 +2476,18 @@ export function LessonViewer({
                       }`}
                     >
                       <div className="md:col-span-3">
-                        <div className="flex items-center gap-2 font-mono text-xs text-slate-500 tabular-nums">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-slate-500 tabular-nums">
                           <span>Scene {scene.sceneNumber} · {scene.durationSec}s</span>
+                          {scene.speaker && (
+                            <span className="font-sans text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-100 text-[#0284C7]">
+                              {scene.speaker}
+                            </span>
+                          )}
                         </div>
                         <div className="font-display font-bold text-[#0B1B4A] mt-0.5">{scene.stage}</div>
-                        {isBackstory && (
-                          <div className="text-xs font-medium text-amber-800 mt-1">
-                            Story Before Main Topic
-                          </div>
-                        )}
                         {scene.onScreenText && (
                           <div className="text-xs text-[#0284C7] mt-1.5">
-                            On-screen: “{scene.onScreenText}”
+                            Board: “{scene.onScreenText}”
                           </div>
                         )}
                       </div>
@@ -2210,7 +2496,7 @@ export function LessonViewer({
                         <p className="leading-relaxed">{scene.visualDescription}</p>
                       </div>
                       <div className="md:col-span-5 text-sm text-slate-800">
-                        <div className="text-xs font-semibold text-slate-500 mb-1">Spoken Narration</div>
+                        <div className="text-xs font-semibold text-slate-500 mb-1">Spoken Indian Voiceover</div>
                         <p className="leading-relaxed">{scene.narration}</p>
                       </div>
                     </div>
@@ -2709,12 +2995,8 @@ export function LessonViewer({
               Day {lesson.dayNumber} — {lesson.title}
             </p>
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 mt-2">
-              {!isRestrictedStudent && (
-                <>
-                  <span>Theory {progress?.theoryCompleted ? '✓' : 'pending'}</span>
-                  <span aria-hidden="true">·</span>
-                </>
-              )}
+              <span>{isRestrictedStudent ? 'Notes' : 'Theory'} {progress?.theoryCompleted ? '✓' : 'pending'}</span>
+              <span aria-hidden="true">·</span>
               <span>PPT {progress?.pptViewed ? '✓' : 'pending'}</span>
               <span aria-hidden="true">·</span>
               <span>Quiz {typeof progress?.score === 'number' ? `${progress.score}%` : 'pending'}</span>

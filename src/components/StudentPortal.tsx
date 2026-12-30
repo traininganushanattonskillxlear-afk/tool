@@ -3,7 +3,11 @@ import {
   Bookmark,
   BookOpen,
   CalendarCheck2,
+  CheckCircle2,
   ClipboardCheck,
+  Clock,
+  Code2,
+  Compass,
   Download,
   FileArchive,
   GraduationCap,
@@ -11,6 +15,7 @@ import {
   LayoutDashboard,
   ListChecks,
   Loader2,
+  Lock,
   MessageCircle,
   Presentation,
   RefreshCw,
@@ -40,8 +45,20 @@ import {
   fetchPptContent,
   fetchStudentAttendance,
   fetchVideoContent,
+  saveLesson,
   updateUserProfile,
 } from '../lib/curriculumService.ts';
+import {
+  AI_COURSE_ROADMAP_DAYS,
+  COURSE_TRACKS,
+  classifyLessonTrack,
+} from '../lib/aiCourseRoadmap.ts';
+import {
+  getLessonSessionPlan,
+  getLessonTeachingStatus,
+  hasRealPracticalLab,
+  withSessionMeta,
+} from '../lib/sessionPlanUtils.ts';
 import {
   buildSaturdayHomework,
   buildSundayPreRead,
@@ -49,6 +66,11 @@ import {
   findPairedSundayLesson,
   getLessonWeekendLabel,
 } from '../lib/weekendPrep.ts';
+import {
+  buildAllCoveredTopicsWhatsAppUrl,
+  OFFICIAL_BATCH_GROUP_NAME,
+  OFFICIAL_TEACHER_PHONE,
+} from '../lib/coveredTopicsShare.ts';
 import type {
   AttendanceRecord,
   AttendanceStatus,
@@ -58,6 +80,7 @@ import type {
   StudentDirectoryEntry,
   StudentProgress,
   Subject,
+  TeachingProgressStatus,
   UserProfile,
 } from '../types/curriculum.ts';
 import { LessonViewer, type LessonViewerTab } from './LessonViewer.tsx';
@@ -111,7 +134,15 @@ export function StudentPortal({
 }: StudentPortalProps) {
   const showStaffActions = isStaff && !studentOnly;
   const sanitizeTab = (next: LessonViewerTab): LessonViewerTab =>
-    studentOnly && next !== 'ppt' && next !== 'quiz' && next !== 'assignment' ? 'ppt' : next;
+    studentOnly &&
+    next !== 'theory' &&
+    next !== 'practical' &&
+    next !== 'ppt' &&
+    next !== 'video' &&
+    next !== 'quiz' &&
+    next !== 'assignment'
+      ? 'theory'
+      : next;
   const storeKey = `skillx_student_view_${profile.uid}`;
   const saved = useMemo(() => {
     try {
@@ -148,7 +179,7 @@ export function StudentPortal({
 
   const [activeLessonId, setActiveLessonId] = useState<string | null>(saved.activeLessonId || null);
   const [activeLessonTab, setActiveLessonTab] = useState<LessonViewerTab>(() =>
-    sanitizeTab(saved.activeLessonTab || (studentOnly ? 'ppt' : 'all'))
+    sanitizeTab(saved.activeLessonTab || (studentOnly ? 'theory' : 'all'))
   );
 
   useEffect(() => {
@@ -179,6 +210,46 @@ export function StudentPortal({
   const [liveAttendance, setLiveAttendance] = useState<AttendanceRecord[]>(attendanceRecords);
   const [refreshingAttendance, setRefreshingAttendance] = useState(false);
   const [attendanceUpdatedAt, setAttendanceUpdatedAt] = useState<string | null>(null);
+  const [updatingCoverageId, setUpdatingCoverageId] = useState<string | null>(null);
+  const [coverageOverrides, setCoverageOverrides] = useState<Record<string, TeachingProgressStatus>>({});
+
+  const getEffectiveTeachingStatus = (l: Lesson): TeachingProgressStatus =>
+    coverageOverrides[l.id] ?? getLessonTeachingStatus(l);
+
+  const handleToggleTopicCoverage = async (l: Lesson, nextStatus: TeachingProgressStatus) => {
+    setUpdatingCoverageId(l.id);
+    setCoverageOverrides((prev) => ({ ...prev, [l.id]: nextStatus }));
+    try {
+      const plan = getLessonSessionPlan(l);
+      await saveLesson(
+        {
+          classId: l.classId,
+          subjectId: l.subjectId,
+          chapterId: l.chapterId,
+          dayNumber: l.dayNumber,
+          title: l.title,
+          status: l.status,
+          practicalActivity: withSessionMeta(l.practicalActivity, {
+            teachingStatus: nextStatus,
+            sessionPlan: plan,
+          }),
+          versionNumber: l.versionNumber || 1,
+          updatedBy: profile.uid,
+          updatedByName: profile.name,
+        },
+        l.id
+      );
+      onRefreshProgress();
+    } catch {
+      setCoverageOverrides((prev) => {
+        const copy = { ...prev };
+        delete copy[l.id];
+        return copy;
+      });
+    } finally {
+      setUpdatingCoverageId(null);
+    }
+  };
 
   useEffect(() => {
     setLiveAttendance(attendanceRecords);
@@ -260,8 +331,10 @@ export function StudentPortal({
     setDisplayName(profile.name);
   }, [profile.name]);
 
+  const hasLessonNotes = (l: Lesson) => Boolean(l.hook || l.detailedExplanation || l.definition);
+
   const publishedLessons = useMemo(
-    () => lessons.filter((l) => l.status === 'published' || isStaff),
+    () => lessons.filter((l) => l.status === 'published' || l.status === 'ready' || isStaff),
     [lessons, isStaff]
   );
 
@@ -269,8 +342,17 @@ export function StudentPortal({
     () =>
       publishedLessons
         .filter((l) => l.classId === effectiveClassId && (!effectiveSubjectId || l.subjectId === effectiveSubjectId))
-        .sort((a, b) => a.dayNumber - b.dayNumber),
+        .sort((a, b) => a.dayNumber - b.dayNumber || a.title.localeCompare(b.title)),
     [publishedLessons, effectiveClassId, effectiveSubjectId]
+  );
+
+  const saturdayLessons = useMemo(
+    () => currentLessons.filter((l) => getLessonWeekendLabel(l) === 'Saturday'),
+    [currentLessons]
+  );
+  const sundayLessons = useMemo(
+    () => currentLessons.filter((l) => getLessonWeekendLabel(l) === 'Sunday'),
+    [currentLessons]
   );
 
   const currentChapters = useMemo(
@@ -292,14 +374,44 @@ export function StudentPortal({
     if (!p) return false;
     if (p.status === 'completed') return true;
     if (studentOnly) {
-      return Boolean(p.assignmentSubmitted || typeof p.score === 'number');
+      return Boolean(p.theoryCompleted || p.assignmentSubmitted || typeof p.score === 'number');
     }
     return Boolean(p.theoryCompleted);
   }).length;
   const pct = currentLessons.length > 0 ? Math.round((completedInSubject / currentLessons.length) * 100) : 0;
 
+  const chapterMap = useMemo(() => {
+    const map = new Map<string, Chapter>();
+    for (const ch of chapters) map.set(ch.id, ch);
+    return map;
+  }, [chapters]);
+
+  const classifiedLessons = useMemo(
+    () =>
+      currentLessons.map((l) => ({
+        lesson: l,
+        track: classifyLessonTrack(l, chapterMap.get(l.chapterId)),
+      })),
+    [currentLessons, chapterMap]
+  );
+
+  const explorerItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_explorer');
+  const creatorItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_creator');
+  const isTrackItemDone = (l: Lesson) => {
+    const p = progressMap.get(l.id);
+    if (getLessonTeachingStatus(l) === 'completed') return true;
+    if (!p) return false;
+    return Boolean(p.status === 'completed' || p.theoryCompleted || p.assignmentSubmitted || typeof p.score === 'number');
+  };
+  const explorerDoneCount = explorerItems.filter((x) => isTrackItemDone(x.lesson)).length;
+  const explorerPct = explorerItems.length > 0 ? Math.round((explorerDoneCount / explorerItems.length) * 100) : 0;
+  const explorerFinished = explorerItems.length > 0 && explorerDoneCount === explorerItems.length;
+  const creatorDoneCount = creatorItems.filter((x) => isTrackItemDone(x.lesson)).length;
+  const creatorPct = creatorItems.length > 0 ? Math.round((creatorDoneCount / creatorItems.length) * 100) : 0;
+
   const todayLesson =
-    currentLessons.find((l) => progressMap.get(l.id)?.status !== 'completed') ||
+    explorerItems.find((x) => !isTrackItemDone(x.lesson))?.lesson ||
+    creatorItems.find((x) => !isTrackItemDone(x.lesson))?.lesson ||
     currentLessons[0] ||
     null;
 
@@ -316,8 +428,14 @@ export function StudentPortal({
     });
   }, [searchQuery, publishedLessons, classes, subjects]);
 
-  const openLesson = (lessonId: string, tab: LessonViewerTab = studentOnly ? 'ppt' : 'all') => {
-    setActiveLessonTab(sanitizeTab(tab));
+  const openLesson = (lessonId: string, tab?: LessonViewerTab) => {
+    const target = lessons.find((l) => l.id === lessonId);
+    const defaultTab: LessonViewerTab = studentOnly
+      ? target && hasLessonNotes(target)
+        ? 'theory'
+        : 'ppt'
+      : 'all';
+    setActiveLessonTab(sanitizeTab(tab || defaultTab));
     setActiveLessonId(lessonId);
   };
 
@@ -465,7 +583,7 @@ export function StudentPortal({
         subjectNameLabel={subLabel}
         chapterLessons={currentLessons.filter((l) => l.chapterId === activeLesson.chapterId)}
         allSubjectLessons={currentLessons}
-        onSelectLesson={(lessonId, nextTab) => openLesson(lessonId, nextTab || (studentOnly ? 'ppt' : 'all'))}
+        onSelectLesson={(lessonId, nextTab) => openLesson(lessonId, nextTab)}
         actorName={profile.name}
         totalDaysInSubject={currentLessons.length || 1}
         completedDaysCount={completedInSubject}
@@ -687,7 +805,9 @@ export function StudentPortal({
                       </h2>
                       <p className="text-sm text-slate-200 leading-relaxed max-w-xl">
                         {studentOnly
-                          ? todayLesson.learningObjective || 'Access your PPT slides, Quick Quiz, and Daily Assignment for today’s topic.'
+                          ? todayLesson.hook ||
+                            todayLesson.learningObjective ||
+                            'Access your Lesson Notes, PPT slides, Quick Quiz, and Daily Assignment for today’s topic.'
                           : todayLesson.hook || todayLesson.learningObjective || 'Start today’s story-first lesson to learn with real-world examples.'}
                       </p>
                     </div>
@@ -719,8 +839,15 @@ export function StudentPortal({
                       ) : (
                         <>
                           <button
-                            onClick={() => openLesson(todayLesson.id, 'ppt')}
+                            onClick={() => openLesson(todayLesson.id, hasLessonNotes(todayLesson) ? 'theory' : 'ppt')}
                             className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#00A8E8] text-[#06102E] text-sm font-semibold rounded-lg hover:bg-sky-300 transition-colors cursor-pointer"
+                          >
+                            <BookOpen className="w-4 h-4" />
+                            {hasLessonNotes(todayLesson) ? 'Read Notes' : 'Open Lesson'}
+                          </button>
+                          <button
+                            onClick={() => openLesson(todayLesson.id, 'ppt')}
+                            className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/10 text-white text-sm font-medium rounded-lg hover:bg-white/20 transition-colors cursor-pointer"
                           >
                             <Presentation className="w-4 h-4" />
                             View PPT
@@ -757,6 +884,145 @@ export function StudentPortal({
               </div>
             </div>
           </div>
+
+          {/* What We Taught — Saturday & Sunday Classes (Synced Live from Admin Panel) */}
+          {currentLessons.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                    What We Taught · Saturday &amp; Sunday Classes
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Day-wise syllabus synced automatically from Admin Panel showing covered and upcoming topics.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-emerald-700">
+                    {currentLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {currentLessons.length} Covered
+                  </span>
+                  {isStaff && (
+                    <a
+                      href={buildAllCoveredTopicsWhatsAppUrl(currentLessons, studentClassLabel)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#16A34A] text-white text-[11px] font-semibold rounded-lg hover:bg-emerald-700"
+                      title={`Share to ${OFFICIAL_BATCH_GROUP_NAME} (+91 ${OFFICIAL_TEACHER_PHONE})`}
+                    >
+                      Send to {OFFICIAL_BATCH_GROUP_NAME}
+                    </a>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-100">
+                {(
+                  [
+                    { label: 'Saturday Classes', accent: '#0284C7', items: saturdayLessons },
+                    { label: 'Sunday Classes', accent: '#F15A29', items: sundayLessons },
+                  ] as const
+                ).map((bucket) => (
+                  <div key={bucket.label} className="p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-[#0B1B4A]" style={{ color: bucket.accent }}>
+                        {bucket.label}
+                      </h3>
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {bucket.items.filter((x) => getEffectiveTeachingStatus(x) === 'completed').length} / {bucket.items.length} covered
+                      </span>
+                    </div>
+                    {bucket.items.length === 0 ? (
+                      <div className="text-xs text-slate-400 py-3">No {bucket.label.toLowerCase()} scheduled yet.</div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {bucket.items.slice(0, 6).map((l) => {
+                          const covered = getEffectiveTeachingStatus(l) === 'completed';
+                          return (
+                            <div
+                              key={l.id}
+                              className={`p-3 rounded-xl border transition-colors ${
+                                covered ? 'bg-emerald-50/40 border-emerald-200' : 'bg-slate-50/70 border-slate-200'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openLesson(l.id, hasLessonNotes(l) ? 'theory' : 'ppt')}
+                                  className="text-left cursor-pointer"
+                                >
+                                  <div className="text-[11px] font-mono font-semibold text-slate-500">
+                                    Day {l.dayNumber}
+                                    {l.scheduledDate ? ` · ${l.scheduledDate}` : ''}
+                                  </div>
+                                  <div className="text-xs sm:text-sm font-bold text-[#0B1B4A] hover:underline">
+                                    {l.title}
+                                  </div>
+                                </button>
+                                {isStaff ? (
+                                  <select
+                                    value={covered ? 'completed' : 'on_process'}
+                                    disabled={updatingCoverageId === l.id}
+                                    onChange={(e) =>
+                                      void handleToggleTopicCoverage(
+                                        l,
+                                        e.target.value as TeachingProgressStatus
+                                      )
+                                    }
+                                    className={`px-2 py-0.5 text-[11px] font-semibold border rounded-md cursor-pointer ${
+                                      covered
+                                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                        : 'bg-amber-50 border-amber-300 text-amber-800'
+                                    }`}
+                                  >
+                                    <option value="on_process">Not Covered</option>
+                                    <option value="completed">Covered ✓</option>
+                                  </select>
+                                ) : (
+                                  <span
+                                    className={`px-2 py-0.5 text-[11px] font-semibold rounded-md ${
+                                      covered
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
+                                    {covered ? 'Covered ✓' : 'Not Covered'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 mt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openLesson(l.id, hasLessonNotes(l) ? 'theory' : 'ppt')}
+                                  className="text-[11px] font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                                >
+                                  Notes
+                                </button>
+                                <span className="text-slate-300">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() => openLesson(l.id, 'assignment')}
+                                  className="text-[11px] font-semibold text-[#0B1B4A] hover:underline cursor-pointer"
+                                >
+                                  Assignment
+                                </button>
+                                <span className="text-slate-300">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() => openLesson(l.id, 'video')}
+                                  className="text-[11px] font-semibold text-[#F15A29] hover:underline cursor-pointer"
+                                >
+                                  30s Video
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Weekend Attendance (Saturday & Sunday) — fetched dynamically from Admin Panel */}
           {latestWeekend && (() => {
@@ -937,17 +1203,16 @@ export function StudentPortal({
             );
           })()}
 
-          {/* Course Overview (Partial Access: PPT, Quiz & Assignment) */}
+          {/* Course Overview — Ordered Track 1 (AI Explorer) → Track 2 (AI Creator) */}
           <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
             <div className="px-5 sm:px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-base sm:text-lg font-bold text-[#0B1B4A] flex items-center gap-2">
                   <Layers className="w-4 h-4 text-[#00A8E8]" />
-                  Course Overview
+                  Course Overview — AI Explorer → AI Creator
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {selectedClassName} · {selectedSubjectName}
-                  {studentOnly ? ' · Access PPT, Quiz & Assignments' : ''}
+                  {selectedClassName} · Finish <strong>AI Explorer</strong> (Intro &amp; AI Tools) first, then start <strong>AI Creator</strong> (Python &amp; Projects)
                 </p>
               </div>
               <button
@@ -955,108 +1220,174 @@ export function StudentPortal({
                 onClick={() => onChangeNav('curriculum')}
                 className="text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
               >
-                Full Overview
+                Full Roadmap
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100 bg-[#F8FBFF] border-b border-slate-100">
-              <div className="p-4 text-center">
-                <div className="font-display text-xl sm:text-2xl font-bold text-[#0B1B4A] tabular-nums">
-                  {currentChapters.length}
-                </div>
-                <div className="text-[11px] font-medium text-slate-500 mt-0.5">Chapters</div>
-              </div>
-              <div className="p-4 text-center">
-                <div className="font-display text-xl sm:text-2xl font-bold text-[#0284C7] tabular-nums">
-                  {currentLessons.length}
-                </div>
-                <div className="text-[11px] font-medium text-slate-500 mt-0.5">PPT Decks</div>
-              </div>
-              <div className="p-4 text-center">
-                <div className="font-display text-xl sm:text-2xl font-bold text-amber-600 tabular-nums">
-                  {currentLessons.filter((l) => (l.quizQuestions?.length || 0) > 0).length}
-                </div>
-                <div className="text-[11px] font-medium text-slate-500 mt-0.5">Quizzes</div>
-              </div>
-              <div className="p-4 text-center">
-                <div className="font-display text-xl sm:text-2xl font-bold text-[#65A30D] tabular-nums">
-                  {currentLessons.length}
-                </div>
-                <div className="text-[11px] font-medium text-slate-500 mt-0.5">Assignments</div>
-              </div>
-            </div>
-
-            {currentChapters.length === 0 ? (
-              <div className="p-6 text-center text-sm text-slate-500">
-                Course chapters for {selectedClassName} · {selectedSubjectName} will appear here once published.
-              </div>
-            ) : (
-              <div className="p-4 sm:p-5 grid sm:grid-cols-2 gap-3.5">
-                {currentChapters.map((ch) => {
-                  const chLessons = currentLessons.filter((l) => l.chapterId === ch.id);
-                  const chDone = chLessons.filter((l) => {
-                    const p = progressMap.get(l.id);
-                    return p?.status === 'completed' || (studentOnly && Boolean(p?.assignmentSubmitted || typeof p?.score === 'number'));
-                  }).length;
-                  const chPct = chLessons.length > 0 ? Math.round((chDone / chLessons.length) * 100) : 0;
-                  const firstLesson = chLessons.find((l) => progressMap.get(l.id)?.status !== 'completed') || chLessons[0];
-                  return (
-                    <div
-                      key={ch.id}
-                      className="border border-slate-200 rounded-xl p-4 bg-white flex flex-col justify-between gap-3"
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-2 text-[11px] mb-1">
-                          <span className="font-mono font-semibold text-[#0284C7]">
-                            Chapter {ch.chapterNumber}
-                          </span>
-                          <span className="text-slate-500 tabular-nums">
-                            {chLessons.length} {chLessons.length === 1 ? 'lesson' : 'lessons'} · {chPct}%
-                          </span>
-                        </div>
-                        <h3 className="font-display text-sm font-bold text-[#0B1B4A] leading-snug">
-                          {ch.chapterName}
-                        </h3>
-                        {ch.description && (
-                          <p className="text-xs text-slate-500 mt-1 line-clamp-2">{ch.description}</p>
-                        )}
-                        <div className="w-full h-1.5 bg-[#EEF4FB] rounded-full overflow-hidden mt-2.5">
-                          <div
-                            className="h-full bg-[#00A8E8] rounded-full transition-all duration-300"
-                            style={{ width: `${chPct}%` }}
-                          />
-                        </div>
+            <div className="p-4 sm:p-5 grid md:grid-cols-2 gap-4 bg-[#F8FBFF]">
+              {/* Track 1: AI Explorer */}
+              <div className="bg-white border border-sky-200 rounded-xl p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-bold text-[#0284C7] uppercase tracking-wider flex items-center gap-1">
+                        <Compass className="w-3.5 h-3.5" />
+                        Track 1 · Finish First
                       </div>
-                      {firstLesson && (
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <h3 className="font-display text-base font-bold text-[#0B1B4A] mt-0.5">
+                        AI Explorer
+                      </h3>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded border shrink-0 ${
+                        explorerFinished
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-sky-50 border-sky-200 text-[#0284C7]'
+                      }`}
+                    >
+                      {explorerFinished ? 'Completed ✓' : `${explorerDoneCount}/${explorerItems.length || 10}`}
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-xs text-slate-600">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>1. Basic Introduction to AI</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {explorerItems.filter((x) => x.track.stageId === 'basic_intro').length || 4} days
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>2. Basic to Advanced AI Tools</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {explorerItems.filter((x) => x.track.stageId === 'ai_tools').length || 6} days
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full h-1.5 bg-[#EEF4FB] rounded-full overflow-hidden">
+                    <div className="h-full bg-[#0284C7] rounded-full transition-all" style={{ width: `${explorerPct}%` }} />
+                  </div>
+                </div>
+                {explorerItems[0] ? (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {(() => {
+                      const nextExp = explorerItems.find((x) => !isTrackItemDone(x.lesson))?.lesson || explorerItems[0].lesson;
+                      return (
+                        <>
                           <button
                             type="button"
-                            onClick={() => openLesson(firstLesson.id, 'ppt')}
+                            onClick={() => openLesson(nextExp.id, hasLessonNotes(nextExp) ? 'theory' : 'ppt')}
                             className="px-2.5 py-1.5 text-[11px] font-semibold bg-[#0B1B4A] text-white rounded-md hover:bg-[#132866] cursor-pointer"
+                          >
+                            {hasLessonNotes(nextExp) ? 'Read Notes' : 'Open Day'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openLesson(nextExp.id, 'ppt')}
+                            className="px-2.5 py-1.5 text-[11px] font-semibold border border-slate-200 text-slate-700 bg-white rounded-md hover:bg-slate-50 cursor-pointer"
                           >
                             PPT
                           </button>
                           <button
                             type="button"
-                            onClick={() => openLesson(firstLesson.id, 'quiz')}
+                            onClick={() => openLesson(nextExp.id, 'quiz')}
                             className="px-2.5 py-1.5 text-[11px] font-semibold border border-amber-300 bg-amber-50 text-amber-900 rounded-md hover:bg-amber-100 cursor-pointer"
                           >
                             Quiz
                           </button>
                           <button
                             type="button"
-                            onClick={() => openLesson(firstLesson.id, 'assignment')}
+                            onClick={() => openLesson(nextExp.id, 'assignment')}
                             className="px-2.5 py-1.5 text-[11px] font-semibold border border-slate-200 text-slate-700 bg-white rounded-md hover:bg-slate-50 cursor-pointer"
                           >
                             Assignment
                           </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onChangeNav('curriculum')}
+                    className="self-start text-xs font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                  >
+                    Preview Track 1 Roadmap →
+                  </button>
+                )}
               </div>
-            )}
+
+              {/* Track 2: AI Creator */}
+              <div className="bg-white border border-orange-200 rounded-xl p-4 flex flex-col justify-between gap-3">
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-bold text-[#F15A29] uppercase tracking-wider flex items-center gap-1">
+                        <Code2 className="w-3.5 h-3.5" />
+                        Track 2 · Starts After Explorer
+                      </div>
+                      <h3 className="font-display text-base font-bold text-[#0B1B4A] mt-0.5">
+                        AI Creator
+                      </h3>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded border shrink-0 ${
+                        explorerFinished
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      {explorerFinished ? (
+                        <>
+                          <CheckCircle2 className="w-3 h-3" />
+                          {creatorDoneCount}/{creatorItems.length || 10}
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="w-3 h-3" />
+                          Locked
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-xs text-slate-600">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>3. Python Programming Foundations</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {creatorItems.filter((x) => x.track.stageId === 'python_foundations').length || 6} days
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>4. Python + AI Creator Projects</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {creatorItems.filter((x) => x.track.stageId === 'ai_creator_projects').length || 4} days
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full h-1.5 bg-orange-50 rounded-full overflow-hidden">
+                    <div className="h-full bg-[#F15A29] rounded-full transition-all" style={{ width: `${creatorPct}%` }} />
+                  </div>
+                </div>
+                {explorerFinished && creatorItems[0] ? (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {(() => {
+                      const nextCr = creatorItems.find((x) => !isTrackItemDone(x.lesson))?.lesson || creatorItems[0].lesson;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => openLesson(nextCr.id, hasLessonNotes(nextCr) ? 'theory' : 'ppt')}
+                          className="px-3 py-1.5 text-[11px] font-semibold bg-[#F15A29] text-white rounded-md hover:bg-orange-600 cursor-pointer"
+                        >
+                          Continue AI Creator
+                        </button>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-amber-800 font-medium">
+                    Complete all AI Explorer days first to unlock Python &amp; AI Creator.
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Upcoming Lessons List */}
@@ -1128,79 +1459,245 @@ export function StudentPortal({
         </div>
       )}
 
-      {/* CURRICULUM */}
+      {/* COURSE OVERVIEW (ORDERED: TRACK 1 AI EXPLORER -> TRACK 2 AI CREATOR) */}
       {activeNav === 'curriculum' && (
         <div className="space-y-6">
-          <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">
-            {selectedClassName} · {selectedSubjectName} Curriculum
-          </h1>
-          {currentChapters.length === 0 && currentLessons.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
-              No chapters published for this subject yet.
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">
+                Course Overview — {selectedClassName}
+              </h1>
+              <p className="text-xs text-slate-500 mt-1">
+                {selectedSubjectName} · Ordered path: <strong>1. AI Explorer</strong> (Basic Introduction → Basic to Advanced AI Tools) → <strong>2. AI Creator</strong> (Python → AI Projects)
+              </p>
             </div>
-          ) : (() => {
-            const matchedChapterIds = new Set(currentChapters.map((c) => c.id));
-            const unmappedLessons = currentLessons.filter((l) => !matchedChapterIds.has(l.chapterId));
-            const chapterBlocks = currentChapters.length > 0 ? currentChapters : [];
-            return (
-              <>
-                {chapterBlocks.map((ch) => {
-                  const chLessons = currentLessons.filter((l) => l.chapterId === ch.id);
-                  if (chLessons.length === 0) return null;
-                  return (
-                    <div key={ch.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-                      <div className="px-6 py-4 bg-[#F8FAFC] border-b border-slate-200 flex items-center justify-between gap-4">
-                        <div>
-                          <div className="text-xs text-slate-500">Chapter {ch.chapterNumber}</div>
-                          <h2 className="font-display text-lg font-bold text-[#0B1B4A]">{ch.chapterName}</h2>
-                        </div>
-                        <Layers className="w-4 h-4 text-slate-400" />
-                      </div>
-                      <div className="divide-y divide-slate-100">
-                        {chLessons.map((l) => {
-                          const p = progressMap.get(l.id);
-                          const statusLabel = studentOnly
-                            ? p?.status === 'completed'
-                              ? 'Completed ✓'
-                              : p?.assignmentSubmitted
-                                ? 'Submitted ✓'
-                                : p?.pptViewed
-                                  ? 'PPT viewed'
-                                  : 'Upcoming'
-                            : p?.status === 'completed'
-                              ? 'Completed ✓'
-                              : p?.theoryCompleted
-                                ? 'Theory done'
-                                : 'Upcoming';
-                          return (
-                            <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-                              <div>
-                                <div className="text-xs font-mono text-[#0284C7] tabular-nums">
-                                  Day {l.dayNumber} · {statusLabel}
+            <span className="text-xs font-mono text-[#0284C7] tabular-nums">
+              {currentLessons.length > 0 ? `${currentLessons.length} Days · ${currentLessons.length * 2} hrs` : '20-Day Blueprint · 40 hrs'}
+            </span>
+          </div>
+
+          {/* Two-Track Journey Banner */}
+          <div className="grid md:grid-cols-2 gap-4">
+            <div className="bg-white border border-sky-200 rounded-2xl p-5 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-bold text-[#0284C7] uppercase tracking-wider flex items-center gap-1.5">
+                    <Compass className="w-3.5 h-3.5" />
+                    Track 1 · Finish First
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1B4A] mt-0.5">AI Explorer</h2>
+                  <p className="text-xs text-slate-600">Basic Introduction → Basic to Advanced AI Tools</p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border shrink-0 ${
+                    explorerFinished
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-sky-50 border-sky-200 text-[#0284C7]'
+                  }`}
+                >
+                  {explorerFinished ? 'Completed ✓' : `${explorerDoneCount}/${explorerItems.length || 10} Done`}
+                </span>
+              </div>
+              <div className="w-full h-2 bg-[#EEF4FB] rounded-full overflow-hidden">
+                <div className="h-full bg-[#0284C7] rounded-full transition-all" style={{ width: `${explorerPct}%` }} />
+              </div>
+            </div>
+
+            <div className="bg-white border border-orange-200 rounded-2xl p-5 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-bold text-[#F15A29] uppercase tracking-wider flex items-center gap-1.5">
+                    <Code2 className="w-3.5 h-3.5" />
+                    Track 2 · After AI Explorer
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1B4A] mt-0.5">AI Creator</h2>
+                  <p className="text-xs text-slate-600">Python Foundations → Python + AI Projects</p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border shrink-0 ${
+                    explorerFinished
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  }`}
+                >
+                  {explorerFinished ? (
+                    <>
+                      <CheckCircle2 className="w-3 h-3" />
+                      Unlocked ({creatorDoneCount}/{creatorItems.length || 10})
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3 h-3" />
+                      Complete Track 1 First
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="w-full h-2 bg-orange-50 rounded-full overflow-hidden">
+                <div className="h-full bg-[#F15A29] rounded-full transition-all" style={{ width: `${creatorPct}%` }} />
+              </div>
+            </div>
+          </div>
+
+          {currentLessons.length === 0 ? (
+            /* Clean Roadmap Preview when no lessons published yet */
+            <div className="space-y-6">
+              {COURSE_TRACKS.map((track) => (
+                <div key={track.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                  <div className="h-1 w-full" style={{ backgroundColor: track.accentHex }} />
+                  <div className="px-6 py-4 bg-[#F8FAFC] border-b border-slate-200">
+                    <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: track.accentHex }}>
+                      {track.badge}
+                    </div>
+                    <h2 className="font-display text-lg font-bold text-[#0B1B4A] mt-0.5">{track.name}</h2>
+                    <p className="text-xs text-slate-500">{track.subtitle}</p>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {track.stages.map((stage) => {
+                      const stageDays = AI_COURSE_ROADMAP_DAYS.filter((d) => d.stageId === stage.id);
+                      return (
+                        <div key={stage.id} className="p-5 space-y-3">
+                          <div>
+                            <div className="text-[11px] font-mono font-semibold text-slate-500">
+                              Stage {stage.chapterNumber} · {stage.label}
+                            </div>
+                            <h3 className="font-display text-sm font-bold text-[#0B1B4A]">
+                              {stage.chapterName}
+                            </h3>
+                          </div>
+                          <div className="grid sm:grid-cols-2 gap-2.5">
+                            {stageDays.map((d) => (
+                              <div key={d.dayNumber} className="border border-slate-200 rounded-xl p-3.5 space-y-1 bg-[#FAFCFF]">
+                                <div className="text-[11px] font-mono text-[#0284C7] font-semibold">
+                                  Day {d.dayNumber} · 2 hrs
                                 </div>
-                                <div className="font-medium text-[#0B1B4A] mt-0.5">{l.title}</div>
+                                <div className="text-sm font-semibold text-[#0B1B4A]">{d.title}</div>
+                                <div className="text-[11px] text-slate-500">
+                                  <span className="text-[#0284C7] font-medium">H1:</span> {d.hour1Title} ·{' '}
+                                  <span className="text-[#F15A29] font-medium">H2:</span> {d.hour2Title}
+                                </div>
                               </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                {!studentOnly ? (
-                                  <>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {COURSE_TRACKS.map((track) => {
+                const trackItems = classifiedLessons.filter((x) => x.track.trackId === track.id);
+                const isCreatorPending = track.id === 'ai_creator' && !explorerFinished;
+                return (
+                  <div key={track.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                    <div className="h-1 w-full" style={{ backgroundColor: track.accentHex }} />
+                    <div className="px-6 py-4 bg-[#F8FAFC] border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: track.accentHex }}>
+                          {track.badge}
+                        </div>
+                        <h2 className="font-display text-lg font-bold text-[#0B1B4A] mt-0.5">{track.name}</h2>
+                        <p className="text-xs text-slate-500">{track.subtitle}</p>
+                      </div>
+                      <span className="text-xs text-slate-500 tabular-nums">
+                        {trackItems.length} day{trackItems.length === 1 ? '' : 's'} · {trackItems.length * 2} hrs
+                      </span>
+                    </div>
+
+                    {isCreatorPending && (
+                      <div className="px-6 py-3 bg-amber-50/70 border-b border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
+                        <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        Finish all <strong>AI Explorer</strong> sessions ({explorerItems.length - explorerDoneCount} remaining) before starting <strong>AI Creator (Python &amp; AI Projects)</strong>.
+                      </div>
+                    )}
+
+                    <div className="divide-y divide-slate-100">
+                      {track.stages.map((stage) => {
+                        const stageItems = trackItems
+                          .filter((x) => x.track.stageId === stage.id)
+                          .sort((a, b) => a.lesson.dayNumber - b.lesson.dayNumber);
+                        if (stageItems.length === 0) return null;
+                        return (
+                          <div key={stage.id} className="divide-y divide-slate-100">
+                            <div className="px-6 py-3 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="text-[11px] font-mono font-semibold text-slate-500">
+                                  Stage {stage.chapterNumber} · {stage.label}
+                                </div>
+                                <h3 className="font-display text-sm font-bold text-[#0B1B4A]">
+                                  {stage.chapterName}
+                                </h3>
+                              </div>
+                              <span className="text-xs text-slate-500 tabular-nums">
+                                {stageItems.length} day{stageItems.length === 1 ? '' : 's'}
+                              </span>
+                            </div>
+
+                            {stageItems.map(({ lesson: l }) => {
+                              const p = progressMap.get(l.id);
+                              const tStatus = getLessonTeachingStatus(l);
+                              const plan = getLessonSessionPlan(l);
+                              const notesReady = hasLessonNotes(l);
+                              const statusLabel =
+                                tStatus === 'completed' || p?.status === 'completed'
+                                  ? 'Completed ✓'
+                                  : p?.assignmentSubmitted
+                                    ? 'Submitted ✓'
+                                    : p?.theoryCompleted
+                                      ? 'Notes done ✓'
+                                      : p?.pptViewed
+                                        ? 'PPT viewed'
+                                        : 'On-Process';
+                              return (
+                                <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+                                  <div className="min-w-0 max-w-2xl space-y-1">
+                                    <div className="text-xs font-mono text-[#0284C7] tabular-nums flex flex-wrap items-center gap-2">
+                                      <span className="font-bold">Day {l.dayNumber} · 2 hrs</span>
+                                      <span
+                                        className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                          tStatus === 'completed' || p?.status === 'completed'
+                                            ? 'bg-emerald-50 text-emerald-700'
+                                            : 'bg-amber-50 text-amber-800'
+                                        }`}
+                                      >
+                                        {statusLabel}
+                                      </span>
+                                      {notesReady && (
+                                        <span className="font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-[#0284C7] border border-sky-200">
+                                          Notes Ready
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="font-medium text-[#0B1B4A]">{l.title}</div>
+                                    <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                                      <Clock className="w-3 h-3 shrink-0 text-slate-400" />
+                                      <span className="truncate">
+                                        <strong className="text-[#0284C7]">H1:</strong> {plan.hour1.title} ·{' '}
+                                        <strong className="text-[#F15A29]">H2:</strong> {plan.hour2.title}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <button
-                                      onClick={() => openLesson(l.id, 'all')}
+                                      onClick={() => openLesson(l.id, 'theory')}
                                       className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
                                     >
-                                      Open Lesson
+                                      {notesReady ? 'Notes' : 'Lesson'}
                                     </button>
+                                    {hasRealPracticalLab(l) && (
+                                      <button
+                                        onClick={() => openLesson(l.id, 'practical')}
+                                        className="px-3 py-1.5 text-xs font-medium border border-sky-200 text-[#0284C7] bg-sky-50 rounded-lg hover:bg-sky-100 cursor-pointer"
+                                      >
+                                        Practical
+                                      </button>
+                                    )}
                                     <button
                                       onClick={() => openLesson(l.id, 'ppt')}
                                       className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                    >
-                                      PPT
-                                    </button>
-                                  </>
-                                ) : (
-                                  <>
-                                    <button
-                                      onClick={() => openLesson(l.id, 'ppt')}
-                                      className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
                                     >
                                       PPT
                                     </button>
@@ -1216,105 +1713,35 @@ export function StudentPortal({
                                     >
                                       Assignment
                                     </button>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-                {unmappedLessons.length > 0 && (
-                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-                    <div className="px-6 py-4 bg-[#F8FAFC] border-b border-slate-200 flex items-center justify-between gap-4">
-                      <div>
-                        <div className="text-xs text-slate-500">Additional</div>
-                        <h2 className="font-display text-lg font-bold text-[#0B1B4A]">Lessons</h2>
-                      </div>
-                      <Layers className="w-4 h-4 text-slate-400" />
-                    </div>
-                    <div className="divide-y divide-slate-100">
-                      {unmappedLessons.map((l) => {
-                        const p = progressMap.get(l.id);
-                        const statusLabel = studentOnly
-                          ? p?.status === 'completed'
-                            ? 'Completed ✓'
-                            : p?.assignmentSubmitted
-                              ? 'Submitted ✓'
-                              : p?.pptViewed
-                                ? 'PPT viewed'
-                                : 'Upcoming'
-                          : p?.status === 'completed'
-                            ? 'Completed ✓'
-                            : p?.theoryCompleted
-                              ? 'Theory done'
-                              : 'Upcoming';
-                        return (
-                          <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-                            <div>
-                              <div className="text-xs font-mono text-[#0284C7] tabular-nums">
-                                Day {l.dayNumber} · {statusLabel}
-                              </div>
-                              <div className="font-medium text-[#0B1B4A] mt-0.5">{l.title}</div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {!studentOnly ? (
-                                <>
-                                  <button
-                                    onClick={() => openLesson(l.id, 'all')}
-                                    className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
-                                  >
-                                    Open Lesson
-                                  </button>
-                                  <button
-                                    onClick={() => openLesson(l.id, 'ppt')}
-                                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                  >
-                                    PPT
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  <button
-                                    onClick={() => openLesson(l.id, 'ppt')}
-                                    className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
-                                  >
-                                    PPT
-                                  </button>
-                                  <button
-                                    onClick={() => openLesson(l.id, 'quiz')}
-                                    className="px-3 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
-                                  >
-                                    Quiz
-                                  </button>
-                                  <button
-                                    onClick={() => openLesson(l.id, 'assignment')}
-                                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                  >
-                                    Assignment
-                                  </button>
-                                </>
-                              )}
-                            </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })}
                     </div>
                   </div>
-                )}
-              </>
-            );
-          })()}
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      {/* ASSIGNMENTS */}
+      {/* ASSIGNMENTS — Exact Admin Day-Wise Order */}
       {activeNav === 'assignments' && (
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100">
-            <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Daily Assignments</h1>
+          <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Day-Wise Assignments</h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Arranged in the exact same Day 1 → Day N order as the Admin Panel (Saturday &amp; Sunday classes).
+              </p>
+            </div>
+            <span className="text-xs font-semibold text-emerald-700">
+              {currentLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {currentLessons.length} Topics Covered
+            </span>
           </div>
           {currentLessons.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-500">No assignments available yet.</div>
@@ -1322,15 +1749,62 @@ export function StudentPortal({
             <div className="divide-y divide-slate-100">
               {currentLessons.map((l) => {
                 const p = progressMap.get(l.id);
+                const weekendDay = getLessonWeekendLabel(l);
+                const covered = getEffectiveTeachingStatus(l) === 'completed';
+                const plan = getLessonSessionPlan(l);
                 return (
-                  <div key={l.id} className="px-6 py-4 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="text-xs text-slate-500 tabular-nums">
-                        Day {l.dayNumber} · {l.chapterName}
+                  <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70">
+                    <div className="space-y-1 min-w-[240px] flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+                        <span className="font-mono font-bold text-[#0284C7]">Day {l.dayNumber}</span>
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                            weekendDay === 'Saturday'
+                              ? 'bg-sky-50 text-[#0284C7]'
+                              : 'bg-orange-50 text-[#F15A29]'
+                          }`}
+                        >
+                          {weekendDay}
+                        </span>
+                        {l.scheduledDate && <span>· {l.scheduledDate}</span>}
+                        {l.chapterName && <span>· {l.chapterName}</span>}
                       </div>
-                      <div className="font-medium text-[#0B1B4A]">{l.title} — Practice</div>
+                      <div className="font-semibold text-[#0B1B4A]">{l.title} — Practice Assignment</div>
+                      <div className="text-[11px] text-slate-500">
+                        Hour 1: {plan.hour1.title} · Hour 2: {plan.hour2.title}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                      {isStaff ? (
+                        <select
+                          value={covered ? 'completed' : 'on_process'}
+                          disabled={updatingCoverageId === l.id}
+                          onChange={(e) =>
+                            void handleToggleTopicCoverage(
+                              l,
+                              e.target.value as TeachingProgressStatus
+                            )
+                          }
+                          className={`px-2 py-1 text-[11px] font-semibold border rounded-lg cursor-pointer ${
+                            covered
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                              : 'bg-amber-50 border-amber-300 text-amber-800'
+                          }`}
+                        >
+                          <option value="on_process">Not Covered</option>
+                          <option value="completed">Covered ✓</option>
+                        </select>
+                      ) : (
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-md ${
+                            covered
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {covered ? 'Covered ✓' : 'Not Covered'}
+                        </span>
+                      )}
                       <span className={`text-xs font-medium ${p?.assignmentSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
                         {p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
                       </span>
@@ -1626,7 +2100,7 @@ export function StudentPortal({
                       <tr>
                         <th className="px-6 py-3 font-medium">Day</th>
                         <th className="px-6 py-3 font-medium">Lesson</th>
-                        {!studentOnly && <th className="px-6 py-3 font-medium">Theory</th>}
+                        <th className="px-6 py-3 font-medium">Notes</th>
                         <th className="px-6 py-3 font-medium">PPT</th>
                         <th className="px-6 py-3 font-medium">Quiz</th>
                         <th className="px-6 py-3 font-medium">Assignment</th>
@@ -1639,12 +2113,12 @@ export function StudentPortal({
                         return (
                           <tr
                             key={l.id}
-                            onClick={() => openLesson(l.id, studentOnly ? 'ppt' : 'all')}
+                            onClick={() => openLesson(l.id, studentOnly ? (hasLessonNotes(l) ? 'theory' : 'ppt') : 'all')}
                             className="hover:bg-slate-50 cursor-pointer"
                           >
                             <td className="px-6 py-3 font-mono text-xs tabular-nums">Day {l.dayNumber}</td>
                             <td className="px-6 py-3 font-medium text-[#0B1B4A]">{l.title}</td>
-                            {!studentOnly && <td className="px-6 py-3 text-xs">{p?.theoryCompleted ? 'Done ✓' : 'Pending'}</td>}
+                            <td className="px-6 py-3 text-xs">{p?.theoryCompleted ? 'Done ✓' : hasLessonNotes(l) ? 'Ready' : 'Pending'}</td>
                             <td className="px-6 py-3 text-xs">{p?.pptViewed ? 'Viewed ✓' : 'Pending'}</td>
                             <td className="px-6 py-3 font-mono text-xs text-[#0284C7] font-semibold tabular-nums">
                               {typeof p?.score === 'number' ? `${p.score}%` : '—'}
@@ -1753,7 +2227,7 @@ export function StudentPortal({
             <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Lesson Downloads</h1>
             <p className="text-xs text-slate-500 mt-0.5">
               {studentOnly
-                ? 'Download PPTX Decks, Quiz PDFs (Questions only), and Assignment PDFs (Questions only).'
+                ? 'Download Notes (Theory PDF), PPTX Decks, Quiz PDFs (Questions only), and Assignment PDFs (Questions only).'
                 : `Download Theory PDFs, Quiz PDFs (Questions only${showStaffActions ? ' & Questions + Answers' : ''}), Assignment PDFs (Questions only${showStaffActions ? ' & Questions + Answers' : ''}), PPTX Decks, or Complete ZIP packs.`}
             </p>
             {downloadError && (
@@ -1773,14 +2247,14 @@ export function StudentPortal({
                     <div className="font-medium text-[#0B1B4A]">{l.title}</div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {!studentOnly && (
+                    {(!studentOnly || hasLessonNotes(l)) && (
                       <button
                         onClick={() => void handleDownloadPdf(l)}
                         disabled={downloadingId === `pdf_${l.id}`}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
                       >
                         {downloadingId === `pdf_${l.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                        Theory PDF
+                        {studentOnly ? 'Notes PDF' : 'Theory PDF'}
                       </button>
                     )}
                     <button

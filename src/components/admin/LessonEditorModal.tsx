@@ -1,8 +1,10 @@
 import {
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   FileArchive,
   History,
+  ListChecks,
   Loader2,
   Presentation,
   RefreshCw,
@@ -18,6 +20,7 @@ import {
   apiGenerateAssignment,
   apiGenerateLesson,
   apiGeneratePpt,
+  apiGenerateTwoLevelQuiz,
   apiGenerateVideo,
   apiRunQualityCheck,
   apiTransformLesson,
@@ -37,6 +40,14 @@ import {
   savePptContent,
   saveVideoContent,
 } from '../../lib/curriculumService.ts';
+import {
+  getLessonSessionPlan,
+  getLessonTeachingStatus,
+  getQuizByLevel,
+  hasRealPracticalLab,
+  mergePracticalPreservingMeta,
+  withSessionMeta,
+} from '../../lib/sessionPlanUtils.ts';
 import type {
   AnswerKey,
   Assignment,
@@ -44,6 +55,8 @@ import type {
   LessonVersion,
   PptContent,
   QualityReport,
+  TeachingProgressStatus,
+  TwoHourSessionPlan,
   UserProfile,
   VideoContent,
 } from '../../types/curriculum.ts';
@@ -80,6 +93,18 @@ export function LessonEditorModal({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [teachingStatus, setTeachingStatus] = useState<TeachingProgressStatus>(() =>
+    getLessonTeachingStatus(lesson)
+  );
+  const [sessionPlan, setSessionPlan] = useState<TwoHourSessionPlan>(() =>
+    getLessonSessionPlan(lesson)
+  );
+
+  const buildMergedPractical = () =>
+    withSessionMeta(draft.practicalActivity, {
+      teachingStatus,
+      sessionPlan,
+    });
 
   useEffect(() => {
     void Promise.all([
@@ -143,7 +168,7 @@ export function LessonEditorModal({
         takeaways: draft.takeaways || [],
         recap: draft.recap || [],
         thinkAboutIt: draft.thinkAboutIt || [],
-        ...(draft.practicalActivity ? { practicalActivity: draft.practicalActivity } : {}),
+        practicalActivity: buildMergedPractical(),
         ...(draft.quizQuestions ? { quizQuestions: draft.quizQuestions } : {}),
         status: statusToUse,
         pptStatus: ppt ? 'ready' : draft.pptStatus || 'pending',
@@ -157,7 +182,12 @@ export function LessonEditorModal({
       draft.id,
       { label, authorId: actor.uid, authorName: actor.name }
     );
-    setDraft((prev) => ({ ...prev, versionNumber: nextVersion, status: statusToUse }));
+    setDraft((prev) => ({
+      ...prev,
+      practicalActivity: buildMergedPractical(),
+      versionNumber: nextVersion,
+      status: statusToUse,
+    }));
     await logAuditEvent({
       actorId: actor.uid,
       actorName: actor.name,
@@ -184,10 +214,18 @@ export function LessonEditorModal({
         subtopic: draft.subtopic || draft.title,
         learningObjective: draft.learningObjective,
       });
+      const mergedPractical = mergePracticalPreservingMeta(
+        buildMergedPractical(),
+        generated.practicalActivity
+      );
+      if (mergedPractical?.sessionPlan) {
+        setSessionPlan(mergedPractical.sessionPlan);
+      }
       const nextDraft = {
         ...draft,
         ...generated,
-        status: 'ready' as const,
+        practicalActivity: mergedPractical,
+        status: 'published' as const,
       };
       setDraft(nextDraft);
       const nextVersion = (draft.versionNumber || 0) + 1;
@@ -199,17 +237,53 @@ export function LessonEditorModal({
           chapterId: draft.chapterId,
           dayNumber: draft.dayNumber,
           title: nextDraft.title,
-          status: 'ready',
+          status: 'published',
           versionNumber: nextVersion,
           updatedBy: actor.uid,
           updatedByName: actor.name,
         },
         draft.id,
-        { label: 'AI Generated Theory', authorId: actor.uid, authorName: actor.name }
+        { label: 'AI Generated Theory & 2-Hour Plan', authorId: actor.uid, authorName: actor.name }
       );
       setDraft((prev) => ({ ...prev, versionNumber: nextVersion }));
       onSaved();
-      setNotice('Story-first theory lesson generated and saved!');
+      setNotice('Story-first notes, 2-hour session plan, and 2-level quiz generated and synced to Student View!');
+    });
+
+  const handleGenerateTwoLevelQuiz = () =>
+    runAction('quiz', async () => {
+      const { quizQuestions } = await apiGenerateTwoLevelQuiz({
+        className: classNameLabel,
+        subjectName: subjectNameLabel,
+        lesson: {
+          ...draft,
+          practicalActivity: buildMergedPractical(),
+        } as unknown as Record<string, unknown>,
+      });
+      if (!quizQuestions.length) {
+        throw new Error('No quiz questions returned. Please try again.');
+      }
+      const nextVersion = (draft.versionNumber || 1) + 1;
+      await saveLesson(
+        {
+          classId: draft.classId,
+          subjectId: draft.subjectId,
+          chapterId: draft.chapterId,
+          dayNumber: draft.dayNumber,
+          title: draft.title,
+          status: draft.status,
+          quizQuestions,
+          practicalActivity: buildMergedPractical(),
+          versionNumber: nextVersion,
+          updatedBy: actor.uid,
+          updatedByName: actor.name,
+        },
+        draft.id,
+        { label: 'Generated 2-Level Quiz (Basic + Advanced)', authorId: actor.uid, authorName: actor.name }
+      );
+      setDraft((prev) => ({ ...prev, quizQuestions, versionNumber: nextVersion }));
+      onSaved();
+      setNotice('Generated 2-Level Quiz (5 Basic on topics/sub-topics + 5 Advanced for Classes 8–10)!');
     });
 
   const handleTransform = (
@@ -239,7 +313,7 @@ export function LessonEditorModal({
       const nextPpt: Omit<PptContent, 'updatedAt'> = {
         lessonId: draft.id,
         classId: draft.classId,
-        status: draft.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         slides,
       };
       await savePptContent(nextPpt);
@@ -250,7 +324,7 @@ export function LessonEditorModal({
           chapterId: draft.chapterId,
           dayNumber: draft.dayNumber,
           title: draft.title,
-          status: draft.status,
+          status: 'published',
           pptStatus: 'ready',
           versionNumber: draft.versionNumber,
           updatedBy: actor.uid,
@@ -259,7 +333,7 @@ export function LessonEditorModal({
         draft.id
       );
       setPpt(nextPpt);
-      setDraft((prev) => ({ ...prev, pptStatus: 'ready' }));
+      setDraft((prev) => ({ ...prev, status: 'published', pptStatus: 'ready' }));
       onSaved();
       setNotice(`Generated ${slides.length}-slide classroom PPT deck!`);
     });
@@ -276,7 +350,7 @@ export function LessonEditorModal({
         classId: draft.classId,
         durationMinutes: v.durationMinutes,
         voiceoverTone: v.voiceoverTone,
-        status: draft.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         scenes: v.scenes,
       };
       await saveVideoContent(nextVid);
@@ -287,7 +361,7 @@ export function LessonEditorModal({
           chapterId: draft.chapterId,
           dayNumber: draft.dayNumber,
           title: draft.title,
-          status: draft.status,
+          status: 'published',
           videoStatus: 'ready',
           versionNumber: draft.versionNumber,
           updatedBy: actor.uid,
@@ -296,7 +370,7 @@ export function LessonEditorModal({
         draft.id
       );
       setVideo(nextVid);
-      setDraft((prev) => ({ ...prev, videoStatus: 'ready' }));
+      setDraft((prev) => ({ ...prev, status: 'published', videoStatus: 'ready' }));
       onSaved();
       setNotice(`Generated ${v.scenes.length}-scene video script blueprint!`);
     });
@@ -311,7 +385,7 @@ export function LessonEditorModal({
       const nextAssign: Omit<Assignment, 'updatedAt'> = {
         lessonId: draft.id,
         classId: draft.classId,
-        status: draft.status === 'published' ? 'published' : 'ready',
+        status: 'published',
         difficulty: result.difficulty,
         remember: result.remember,
         understand: result.understand,
@@ -332,7 +406,7 @@ export function LessonEditorModal({
           chapterId: draft.chapterId,
           dayNumber: draft.dayNumber,
           title: draft.title,
-          status: draft.status,
+          status: 'published',
           assignmentStatus: 'ready',
           versionNumber: draft.versionNumber,
           updatedBy: actor.uid,
@@ -342,7 +416,7 @@ export function LessonEditorModal({
       );
       setAssignment(nextAssign);
       setAnswerKey(nextKey);
-      setDraft((prev) => ({ ...prev, assignmentStatus: 'ready' }));
+      setDraft((prev) => ({ ...prev, status: 'published', assignmentStatus: 'ready' }));
       onSaved();
       setNotice('Generated daily assignment and hidden teacher Answer Key!');
     });
@@ -519,6 +593,14 @@ export function LessonEditorModal({
             {video ? 'Regen Script' : 'Video Script'}
           </button>
           <button
+            onClick={() => void handleGenerateTwoLevelQuiz()}
+            disabled={Boolean(busyAction)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-50 border border-amber-200 text-amber-900 rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+          >
+            {busyAction === 'quiz' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ListChecks className="w-3.5 h-3.5" />}
+            {draft.quizQuestions?.length ? 'Regen 2-Level Quiz' : '2-Level Quiz'}
+          </button>
+          <button
             onClick={() => void handleGenerateAssignment()}
             disabled={Boolean(busyAction)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
@@ -646,7 +728,7 @@ export function LessonEditorModal({
 
           {/* Manual Rich Section Editors */}
           <div className="grid md:grid-cols-12 gap-4">
-            <div className="md:col-span-6">
+            <div className="md:col-span-5">
               <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Lesson Title</label>
               <input
                 type="text"
@@ -656,7 +738,7 @@ export function LessonEditorModal({
               />
             </div>
             <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Day Number</label>
+              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Day #</label>
               <input
                 type="number"
                 min={1}
@@ -665,17 +747,159 @@ export function LessonEditorModal({
                 className="w-full px-3.5 py-2 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg tabular-nums"
               />
             </div>
-            <div className="md:col-span-4">
-              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Class Date & Timing</label>
+            <div className="md:col-span-3">
+              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Date &amp; 2-Hr Timing</label>
               <input
                 type="text"
                 value={draft.scheduledDate || ''}
                 onChange={(e) => setDraft((prev) => ({ ...prev, scheduledDate: e.target.value.slice(0, 80) }))}
-                placeholder="e.g., Sat, 26 Dec 2026 · 4 PM–6 PM"
-                className="w-full px-3.5 py-2 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg font-mono text-xs tabular-nums"
+                placeholder="Sat, 26 Dec · 4 PM–6 PM"
+                className="w-full px-3.5 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg font-mono tabular-nums"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Class Status</label>
+              <select
+                value={teachingStatus}
+                onChange={(e) => setTeachingStatus(e.target.value as TeachingProgressStatus)}
+                className={`w-full px-2.5 py-2 text-xs font-semibold border rounded-lg ${
+                  teachingStatus === 'completed'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : 'bg-amber-50 border-amber-300 text-amber-800'
+                }`}
+              >
+                <option value="on_process">On-Process</option>
+                <option value="completed">Completed</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Main Topic</label>
+              <input
+                type="text"
+                value={draft.topicName || ''}
+                onChange={(e) => setDraft((prev) => ({ ...prev, topicName: e.target.value }))}
+                placeholder="e.g., How AI Sees Pictures"
+                className="w-full px-3.5 py-2 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#0B1B4A] mb-1">Sub-Topics (comma-separated)</label>
+              <input
+                type="text"
+                value={draft.subtopic || ''}
+                onChange={(e) => setDraft((prev) => ({ ...prev, subtopic: e.target.value }))}
+                placeholder="Pixels, Patterns, Image Labels"
+                className="w-full px-3.5 py-2 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg"
               />
             </div>
           </div>
+
+          {/* 2-Hour Day-Wise Session Plan */}
+          <div className="bg-[#F8FBFF] border border-sky-200/80 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0B1B4A]">
+                <Clock className="w-4 h-4 text-[#0284C7]" />
+                2-Hour Session Plan (What Should Be Covered)
+              </div>
+              <span className="text-[11px] font-medium text-slate-500">
+                Total: {(sessionPlan.hour1.durationMinutes || 60) + (sessionPlan.hour2.durationMinutes || 60)} min
+              </span>
+            </div>
+            <div className="grid md:grid-cols-2 gap-4">
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold text-[#0284C7] uppercase tracking-wide">
+                  Hour 1 (0–60 min) · Concepts &amp; Topics
+                </div>
+                <input
+                  type="text"
+                  value={sessionPlan.hour1.title}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour1: { ...prev.hour1, title: e.target.value },
+                    }))
+                  }
+                  placeholder="Hour 1 heading"
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg font-medium"
+                />
+                <textarea
+                  rows={2}
+                  value={sessionPlan.hour1.focus}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour1: { ...prev.hour1, focus: e.target.value },
+                    }))
+                  }
+                  placeholder="What to teach in Hour 1..."
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                />
+                <input
+                  type="text"
+                  value={sessionPlan.hour1.subtopics.join(', ')}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour1: {
+                        ...prev.hour1,
+                        subtopics: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
+                      },
+                    }))
+                  }
+                  placeholder="Sub-topics covered (comma-separated)"
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold text-[#F15A29] uppercase tracking-wide">
+                  Hour 2 (60–120 min) · Practice, Assignment &amp; Quiz
+                </div>
+                <input
+                  type="text"
+                  value={sessionPlan.hour2.title}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour2: { ...prev.hour2, title: e.target.value },
+                    }))
+                  }
+                  placeholder="Hour 2 heading"
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg font-medium"
+                />
+                <textarea
+                  rows={2}
+                  value={sessionPlan.hour2.focus}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour2: { ...prev.hour2, focus: e.target.value },
+                    }))
+                  }
+                  placeholder="Activities, topic-based assignment & 2-level quiz..."
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                />
+                <input
+                  type="text"
+                  value={sessionPlan.hour2.subtopics.join(', ')}
+                  onChange={(e) =>
+                    setSessionPlan((prev) => ({
+                      ...prev,
+                      hour2: {
+                        ...prev.hour2,
+                        subtopics: e.target.value.split(',').map((s) => s.trim()).filter(Boolean),
+                      },
+                    }))
+                  }
+                  placeholder="Tasks covered (comma-separated)"
+                  className="w-full px-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+          </div>
+
           {textField('learningObjective', 'Learning Objective', 2)}
           {textField('hook', 'Step 1 — Real-World Hook (Never start with a definition!)', 2)}
           {textField('story', 'Step 2 — Story / Situation', 3)}
@@ -691,13 +915,18 @@ export function LessonEditorModal({
             <div className="p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg">
               <div className="font-semibold text-[#0B1B4A]">Practical Lab</div>
               <div className="text-slate-600 mt-1">
-                {draft.practicalActivity ? draft.practicalActivity.title : 'Not generated yet'}
+                {hasRealPracticalLab(draft) ? draft.practicalActivity?.title : 'Not generated yet'}
               </div>
             </div>
             <div className="p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg">
-              <div className="font-semibold text-[#0B1B4A]">Quick Quiz</div>
+              <div className="font-semibold text-[#0B1B4A]">2-Level Quiz</div>
               <div className="text-slate-600 mt-1">
-                {draft.quizQuestions?.length ? `${draft.quizQuestions.length} MCQ questions` : 'Not generated yet'}
+                {(() => {
+                  const qg = getQuizByLevel(draft);
+                  if (!qg.all.length) return 'Not generated yet';
+                  if (qg.advanced.length > 0) return `Basic: ${qg.basic.length} · Advanced: ${qg.advanced.length}`;
+                  return `${qg.all.length} Basic Qs`;
+                })()}
               </div>
             </div>
             <div className="p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg">
