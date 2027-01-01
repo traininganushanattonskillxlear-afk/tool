@@ -32,8 +32,9 @@ import {
   getCourseLessonsForClass,
 } from '../../lib/courseCompletion.ts';
 import {
+  fetchAnswerKey,
   fetchAssignment,
-  upsertStudentProgress,
+  trySaveStudentAutoCheck,
 } from '../../lib/curriculumService.ts';
 import type {
   AssignmentAutoCheckResult,
@@ -194,19 +195,32 @@ export function StudentSubmissionsModal({
 
           if (!lesson) continue;
 
-          const assignmentDoc = await fetchAssignment(lesson.id).catch(() => null);
+          const [assignmentDoc, answerKeyDoc] = await Promise.all([
+            fetchAssignment(lesson.id).catch(() => null),
+            fetchAnswerKey(lesson.id).catch(() => null),
+          ]);
           if (!assignmentDoc) continue;
 
           const savedStd = p.assignmentResponses?._std;
           const band: AssignmentBand =
             savedStd === 'senior' || savedStd === 'junior' ? savedStd : defaultBand;
-          const resolved = resolveAssignmentForBand(assignmentDoc, null, band);
+          const resolved = resolveAssignmentForBand(assignmentDoc, answerKeyDoc, band);
+          const answerKeyLookup = new Map<string, string>();
+          for (const ak of resolved.answerKey?.answers || []) {
+            const key = normalizeQuestionKey(ak.questionId);
+            const exactAns = String(ak.answer || '').trim();
+            if (key && exactAns) answerKeyLookup.set(key, exactAns);
+          }
+
           const items = collectAssignmentCheckItems(
             resolved.assignment,
             p.assignmentResponses,
             band,
             false
-          );
+          ).map((item) => {
+            const exactAnswer = answerKeyLookup.get(normalizeQuestionKey(item.id));
+            return exactAnswer ? { ...item, expectedAnswer: exactAnswer } : item;
+          });
 
           const promptLookup: Record<string, string> = {};
           for (const item of items) {
@@ -260,18 +274,15 @@ export function StudentSubmissionsModal({
               [AUTO_CHECK_META_KEY]: serializeAutoCheckResult(finalResult),
             };
 
-            try {
-              await upsertStudentProgress({
-                studentId: student.uid,
-                lesson,
-                existing: p,
-                patch: {
-                  assignmentSubmitted: true,
-                  assignmentResponses: nextResponses,
-                },
-              });
+            const saveOutcome = await trySaveStudentAutoCheck({
+              studentId: student.uid,
+              lesson,
+              existing: p,
+              assignmentResponses: nextResponses,
+            });
+            if (saveOutcome.saved) {
               savedCount += 1;
-            } catch {
+            } else if (saveOutcome.permissionDenied) {
               saveBlocked = true;
             }
           } catch {
@@ -286,7 +297,7 @@ export function StudentSubmissionsModal({
         if (saveBlocked && checkedNow > 0) {
           setStatusNotice({
             tone: 'warn',
-            text: `Checked ${checkedNow} assignment${checkedNow === 1 ? '' : 's'} and calculated scores below. To push admin-triggered scores straight into the student's portal automatically, publish the updated firestore.rules in Firebase Console.`,
+            text: `Checked ${checkedNow} assignment${checkedNow === 1 ? '' : 's'} using the exact Answer Key below. Student portals also auto-check & sync scores automatically when the student logs in. To push scores directly from Admin Panel too, open the Rules link below and publish firestore.rules.`,
           });
         } else if (failedCount > 0) {
           setStatusNotice({
@@ -539,7 +550,19 @@ export function StudentSubmissionsModal({
                   ) : (
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   )}
-                  <span>{statusNotice.text}</span>
+                  <div className="space-y-1.5">
+                    <div>{statusNotice.text}</div>
+                    {statusNotice.tone === 'warn' && (
+                      <a
+                        href="https://console.firebase.google.com/project/gen-lang-client-0449110724/firestore/databases/ai-studio-93357388-b244-49d4-8f22-168026ff0efd/rules"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-[#0284C7] hover:underline"
+                      >
+                        Open Firebase Firestore Rules directly →
+                      </a>
+                    )}
+                  </div>
                 </div>
               )}
 

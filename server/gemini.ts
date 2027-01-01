@@ -1445,6 +1445,7 @@ export interface AutoCheckItemInput {
   section: string;
   prompt: string;
   hint?: string;
+  expectedAnswer?: string;
   studentAnswer: string;
 }
 
@@ -1483,9 +1484,9 @@ export async function checkAssignmentAnswersWithAI(params: {
     section: String(it.section || '').trim().slice(0, 48),
     prompt: String(it.prompt || '').trim().slice(0, 800),
     hint: it.hint ? String(it.hint).trim().slice(0, 300) : '',
+    expectedAnswer: it.expectedAnswer ? String(it.expectedAnswer).trim().slice(0, 1500) : '',
     studentAnswer: String(it.studentAnswer || '').trim().slice(0, 2000),
   }));
-
   const lessonSummary = [
     `Title: ${String(lesson.title || '')}`,
     lesson.subtopic ? `Sub-topic: ${String(lesson.subtopic)}` : '',
@@ -1505,14 +1506,15 @@ Use the lesson notes below as the ground truth:
 ${lessonSummary}
 
 Evaluate EVERY question below carefully and fairly:
-- Accept correct meaning written in the student's own age-appropriate words (do not penalize minor spelling/grammar mistakes if the concept is right).
+- When "expectedAnswer" is provided for a question, treat it as the OFFICIAL EXACT ANSWER KEY and grade the student's answer directly against it.
+- Accept correct meaning written in the student's own age-appropriate words (do not penalize minor spelling/grammar mistakes if the concept matches the answer key/lesson).
 - Mark "correct" when the answer accurately answers the question.
 - Mark "partial" when the answer has part of the right idea but misses an important detail or example.
 - Mark "wrong" when the answer is incorrect, off-topic, or shows a misconception.
 - Mark "unanswered" when studentAnswer is empty or blank.
-- For EVERY question, provide "correctAnswer" with a clear, concise model answer appropriate for ${bandLabel} students (so if the student was wrong, partial, or unanswered, they immediately learn the exact right answer).
+- For EVERY question, provide "correctAnswer" with the exact, direct, unambiguous model answer (if "expectedAnswer" is non-empty, return that exact answer cleanly). Never give vague hints like "review the notes".
 - Provide short, encouraging, specific "feedback" (1-2 sentences) explaining why the student's answer is right or what they missed.
-- For Creative Activity (C1), judge effort and relevance to the task kindly and provide a clear sample/expected answer.
+- For Creative Activity (C1), judge effort and relevance to the task kindly and provide a clear exact sample answer.
 
 Questions & Student Answers:
 ${JSON.stringify(safeItems, null, 2)}
@@ -1592,8 +1594,11 @@ Return ONLY valid JSON matching the requested schema.`;
         id: it.id,
         section: it.section,
         status: 'unanswered',
-        feedback: match?.feedback || 'No answer was written yet. Review the correct answer below and try again!',
-        correctAnswer: match?.correctAnswer || 'Please review the lesson notes and write your answer.',
+        feedback: match?.feedback || 'No answer was written yet. Review the exact correct answer below and try again!',
+        correctAnswer:
+          it.expectedAnswer ||
+          match?.correctAnswer ||
+          'Please review the lesson notes and write your answer.',
       };
     }
 
@@ -1617,8 +1622,11 @@ Return ONLY valid JSON matching the requested schema.`;
         match?.feedback ||
         (status === 'correct'
           ? 'Great job! Your answer is correct.'
-          : 'Check the correct answer below to improve your response.'),
-      correctAnswer: match?.correctAnswer || 'Please review the lesson notes for the model answer.',
+          : 'Compare your response with the exact correct answer below.'),
+      correctAnswer:
+        it.expectedAnswer ||
+        match?.correctAnswer ||
+        'Please review the lesson notes for the model answer.',
     };
   });
 

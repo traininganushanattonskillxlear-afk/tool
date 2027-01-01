@@ -12,6 +12,7 @@ export interface AssignmentCheckItemInput {
   section: string;
   prompt: string;
   hint?: string;
+  expectedAnswer?: string;
   studentAnswer: string;
 }
 

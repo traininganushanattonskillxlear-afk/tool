@@ -14,6 +14,7 @@ const checkAssignmentSchema = z.object({
         section: z.string().min(1).max(48),
         prompt: z.string().min(1).max(800),
         hint: z.string().max(300).optional(),
+        expectedAnswer: z.string().max(1500).optional(),
         studentAnswer: z.string().max(2500),
       })
     )

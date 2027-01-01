@@ -241,6 +241,7 @@ export async function apiCheckAssignment(params: {
     section: string;
     prompt: string;
     hint?: string;
+    expectedAnswer?: string;
     studentAnswer: string;
   }>;
 }) {

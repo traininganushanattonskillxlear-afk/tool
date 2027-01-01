@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  apiCheckAssignment,
   downloadAssignmentPdf,
   downloadLessonZip,
   downloadPptxDeck,
@@ -38,10 +39,15 @@ import {
   resolveAssignmentForBand,
 } from '../lib/assignmentLevels.ts';
 import {
+  AUTO_CHECK_META_KEY,
+  collectAssignmentCheckItems,
+  computeResponseSignature,
   computeStudentAssignmentScoreStats,
   getAssignmentScoreBadgeClass,
   getAssignmentScoreTextClass,
+  hasAnyWrittenAnswer,
   parseAutoCheckResult,
+  serializeAutoCheckResult,
 } from '../lib/assignmentAutoCheck.ts';
 import { buildWhatsAppHref } from '../lib/adminUserProvisioning.ts';
 import { mergeClassesWithDefaults } from '../lib/classOptions.ts';
@@ -61,6 +67,7 @@ import {
   fetchVideoContent,
   saveLesson,
   updateUserProfile,
+  upsertStudentProgress,
 } from '../lib/curriculumService.ts';
 import {
   AI_COURSE_ROADMAP_DAYS,
@@ -89,6 +96,7 @@ import {
   OFFICIAL_TEACHER_PHONE,
 } from '../lib/coveredTopicsShare.ts';
 import type {
+  AssignmentAutoCheckResult,
   AttendanceRecord,
   AttendanceStatus,
   Chapter,
@@ -509,6 +517,131 @@ export function StudentPortal({
     () => computeStudentAssignmentScoreStats(orderedProgressRecords),
     [orderedProgressRecords]
   );
+
+  // Automatically check & save scores for a student's own submitted assignments whenever they open their portal.
+  // Runs under the student's own account so it persists cross-device immediately with the live Firestore rules.
+  const [autoSyncStatus, setAutoSyncStatus] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+  }>({ running: false, done: 0, total: 0 });
+  const autoSyncAttemptedRef = useRef<Set<string>>(new Set());
+  const autoSyncRunningRef = useRef(false);
+
+  useEffect(() => {
+    if (isStaff || autoSyncRunningRef.current || orderedLessons.length === 0) return;
+
+    const candidates = orderedLessons.filter((l) => {
+      const p = progressMap.get(l.id);
+      if (!p) return false;
+      const hasResp = Object.entries(p.assignmentResponses || {}).some(
+        ([k, v]) => !k.startsWith('_') && String(v || '').trim().length > 0
+      );
+      if (!p.assignmentSubmitted && !hasResp) return false;
+      const existingCheck = parseAutoCheckResult(p.assignmentResponses);
+      if (existingCheck && !autoSyncAttemptedRef.current.has(`${l.id}_${existingCheck.signature}`)) {
+        return false;
+      }
+      const attemptKey = `${l.id}_${Object.entries(p.assignmentResponses || {})
+        .filter(([k]) => !k.startsWith('_'))
+        .map(([k, v]) => `${k}:${v}`)
+        .join('|')}`;
+      return !existingCheck && !autoSyncAttemptedRef.current.has(attemptKey);
+    });
+
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    autoSyncRunningRef.current = true;
+    setAutoSyncStatus({ running: true, done: 0, total: candidates.length });
+
+    void (async () => {
+      let updatedCount = 0;
+      try {
+        for (let i = 0; i < candidates.length; i += 1) {
+          if (cancelled) break;
+          const l = candidates[i];
+          const p = progressMap.get(l.id);
+          if (!p) continue;
+          const attemptKey = `${l.id}_${Object.entries(p.assignmentResponses || {})
+            .filter(([k]) => !k.startsWith('_'))
+            .map(([k, v]) => `${k}:${v}`)
+            .join('|')}`;
+          autoSyncAttemptedRef.current.add(attemptKey);
+
+          setAutoSyncStatus({ running: true, done: i, total: candidates.length });
+          const assignmentDoc = await fetchAssignment(l.id).catch(() => null);
+          if (!assignmentDoc || cancelled) continue;
+
+          const resolved = resolveAssignmentForBand(assignmentDoc, null, studentBand);
+          const items = collectAssignmentCheckItems(
+            resolved.assignment,
+            p.assignmentResponses,
+            studentBand,
+            true
+          );
+          if (!hasAnyWrittenAnswer(items)) continue;
+
+          const signature = computeResponseSignature(studentBand, items);
+          const existingCheck = parseAutoCheckResult(p.assignmentResponses);
+          if (existingCheck && existingCheck.signature === signature) continue;
+
+          try {
+            const { evaluation } = await apiCheckAssignment({
+              className: studentClassLabel,
+              subjectName: 'AI Courses',
+              band: studentBand,
+              lesson: {
+                title: l.title,
+                subtopic: l.subtopic,
+                definition: l.definition,
+                simplerExplanation: l.simplerExplanation,
+                detailedExplanation: l.detailedExplanation,
+                takeaways: l.takeaways,
+              },
+              items,
+            });
+            if (cancelled) break;
+
+            const finalResult: AssignmentAutoCheckResult = {
+              ...evaluation,
+              signature,
+            };
+            const nextResponses: Record<string, string> = {
+              ...(p.assignmentResponses || {}),
+              _std: studentBand,
+              [AUTO_CHECK_META_KEY]: serializeAutoCheckResult(finalResult),
+            };
+            await upsertStudentProgress({
+              studentId: profile.uid,
+              lesson: l,
+              existing: p,
+              patch: {
+                assignmentSubmitted: true,
+                assignmentResponses: nextResponses,
+              },
+            });
+            autoSyncAttemptedRef.current.add(`${l.id}_${signature}`);
+            updatedCount += 1;
+          } catch {
+            // Leave silent so student can still open the assignment and retry cleanly
+          }
+        }
+        if (updatedCount > 0 && !cancelled) {
+          triggerProgressRefresh(true);
+        }
+      } finally {
+        autoSyncRunningRef.current = false;
+        if (!cancelled) {
+          setAutoSyncStatus({ running: false, done: candidates.length, total: candidates.length });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaff, orderedLessons, progressMap, studentBand, studentClassLabel, profile.uid, triggerProgressRefresh]);
 
   const explorerItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_explorer');
   const creatorItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_creator');
@@ -2012,6 +2145,15 @@ export function StudentPortal({
               </button>
             </div>
           </div>
+
+          {autoSyncStatus.running && (
+            <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-2.5 flex items-center gap-2 text-xs text-[#0B1B4A]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#0284C7] shrink-0" />
+              <span>
+                Auto-checking your submitted assignments ({autoSyncStatus.done}/{autoSyncStatus.total})… Scores will update automatically.
+              </span>
+            </div>
+          )}
 
           {orderedLessons.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">

@@ -1398,6 +1398,50 @@ export async function upsertStudentProgress(params: {
   }
 }
 
+/**
+ * Persists an auto-check result from a staff Performance Report view without emitting a fatal
+ * console error if the project's live Firestore rules have not yet been republished with staff write access.
+ */
+export async function trySaveStudentAutoCheck(params: {
+  studentId: string;
+  lesson: Lesson;
+  existing: StudentProgress;
+  assignmentResponses: Record<string, string>;
+}): Promise<{ saved: boolean; permissionDenied: boolean }> {
+  const id = `${params.studentId}_${params.lesson.id}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ref = doc(db, 'student_progress', id);
+  const nextTheory = params.existing.theoryCompleted ?? false;
+  const nextPpt = params.existing.pptViewed ?? false;
+  const nextAssign = true;
+  const nextBookmark = params.existing.bookmarked ?? false;
+  const nextScore = params.existing.score;
+  const hasQuiz = typeof nextScore === 'number' && Number.isFinite(nextScore);
+  const nextStatus: StudentProgress['status'] =
+    nextAssign && (nextTheory || nextPpt || hasQuiz) ? 'completed' : 'in_progress';
+
+  try {
+    await updateDoc(ref, {
+      status: nextStatus,
+      theoryCompleted: nextTheory,
+      pptViewed: nextPpt,
+      assignmentSubmitted: nextAssign,
+      bookmarked: nextBookmark,
+      assignmentResponses: params.assignmentResponses,
+      ...(hasQuiz ? { score: nextScore } : {}),
+      ...(nextStatus === 'completed' ? { completedAt: serverTimestamp() } : {}),
+      updatedAt: serverTimestamp(),
+    });
+    return { saved: true, permissionDenied: false };
+  } catch (error) {
+    const errObj = error as { code?: string; message?: string };
+    const msg = String(errObj?.message || '').toLowerCase();
+    if (errObj?.code === 'permission-denied' || msg.includes('missing or insufficient permissions')) {
+      return { saved: false, permissionDenied: true };
+    }
+    return { saved: false, permissionDenied: false };
+  }
+}
+
 // ------------------------------------------------------------------
 // Audit Logs
 // ------------------------------------------------------------------
