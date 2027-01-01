@@ -387,15 +387,35 @@ function sanitizeVideoPayload(lessonId: string, data: Record<string, unknown>) {
   return out;
 }
 
+function sanitizeAssignmentTier(raw: unknown, defaultStdRange: string) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const tier = raw as Record<string, unknown>;
+  return {
+    difficulty: clampStr(tier.difficulty || defaultStdRange, 120),
+    stdRange: clampStr(tier.stdRange || defaultStdRange, 40),
+    remember: deepStripUndefined(clampArray(tier.remember, 10)),
+    understand: deepStripUndefined(clampArray(tier.understand, 10)),
+    apply: deepStripUndefined(clampArray(tier.apply, 10)),
+    think: deepStripUndefined(clampArray(tier.think, 10)),
+    creativeActivity:
+      tier.creativeActivity && typeof tier.creativeActivity === 'object' && !Array.isArray(tier.creativeActivity)
+        ? deepStripUndefined(tier.creativeActivity)
+        : {},
+  };
+}
+
 function sanitizeAssignmentPayload(lessonId: string, data: Record<string, unknown>) {
   const cleanLessonId = sanitizeDocId(lessonId) || sanitizeDocId(data.lessonId);
-  return {
+  const junior = sanitizeAssignmentTier(data.junior, 'Std 4–6');
+  const senior = sanitizeAssignmentTier(data.senior, 'Std 7–10');
+  const rawLevel = String(data.level || '');
+  const out: Record<string, unknown> = {
     lessonId: cleanLessonId,
     classId: sanitizeDocId(data.classId) || 'class_4',
     status: ['ready', 'published', 'draft'].includes(String(data.status))
       ? String(data.status)
       : 'ready',
-    difficulty: clampStr(data.difficulty || 'Moderate', 40),
+    difficulty: clampStr(data.difficulty || 'Moderate', 120),
     remember: deepStripUndefined(clampArray(data.remember, 10)),
     understand: deepStripUndefined(clampArray(data.understand, 10)),
     apply: deepStripUndefined(clampArray(data.apply, 10)),
@@ -405,6 +425,14 @@ function sanitizeAssignmentPayload(lessonId: string, data: Record<string, unknow
         ? deepStripUndefined(data.creativeActivity)
         : {},
   };
+  if (['junior', 'senior', 'both'].includes(rawLevel)) {
+    out.level = rawLevel;
+  } else if (junior && senior) {
+    out.level = 'both';
+  }
+  if (junior) out.junior = junior;
+  if (senior) out.senior = senior;
+  return out as { lessonId: string; [key: string]: unknown };
 }
 
 function sanitizeAnswerKeyPayload(lessonId: string, data: Record<string, unknown>) {
@@ -415,6 +443,18 @@ function sanitizeAnswerKeyPayload(lessonId: string, data: Record<string, unknown
   };
   if (data.gradingNotes !== undefined && data.gradingNotes !== null) {
     out.gradingNotes = clampStr(data.gradingNotes, 2000);
+  }
+  if (Array.isArray(data.juniorAnswers) && data.juniorAnswers.length > 0) {
+    out.juniorAnswers = deepStripUndefined(clampArray(data.juniorAnswers, 30));
+  }
+  if (data.juniorGradingNotes !== undefined && data.juniorGradingNotes !== null && String(data.juniorGradingNotes).trim()) {
+    out.juniorGradingNotes = clampStr(data.juniorGradingNotes, 2000);
+  }
+  if (Array.isArray(data.seniorAnswers) && data.seniorAnswers.length > 0) {
+    out.seniorAnswers = deepStripUndefined(clampArray(data.seniorAnswers, 30));
+  }
+  if (data.seniorGradingNotes !== undefined && data.seniorGradingNotes !== null && String(data.seniorGradingNotes).trim()) {
+    out.seniorGradingNotes = clampStr(data.seniorGradingNotes, 2000);
   }
   return out;
 }

@@ -262,25 +262,32 @@ service cloud.firestore {
 
     function isValidAssignment(data) {
       return data.keys().hasAll(['lessonId', 'classId', 'status', 'difficulty', 'remember', 'understand', 'apply', 'think', 'creativeActivity', 'updatedAt'])
-        && data.keys().hasOnly(['lessonId', 'classId', 'status', 'difficulty', 'remember', 'understand', 'apply', 'think', 'creativeActivity', 'updatedAt'])
+        && data.keys().hasOnly(['lessonId', 'classId', 'status', 'difficulty', 'level', 'remember', 'understand', 'apply', 'think', 'creativeActivity', 'junior', 'senior', 'updatedAt'])
         && data.lessonId is string && isValidId(data.lessonId)
         && data.classId is string && isValidId(data.classId)
         && data.status in ['ready', 'published', 'draft']
-        && data.difficulty is string && data.difficulty.size() <= 40
+        && data.difficulty is string && data.difficulty.size() <= 120
+        && (!('level' in data) || data.level in ['junior', 'senior', 'both'])
         && data.remember is list && data.remember.size() <= 10
         && data.understand is list && data.understand.size() <= 10
         && data.apply is list && data.apply.size() <= 10
         && data.think is list && data.think.size() <= 10
         && data.creativeActivity is map
+        && (!('junior' in data) || data.junior is map)
+        && (!('senior' in data) || data.senior is map)
         && data.updatedAt is timestamp;
     }
 
     function isValidAnswerKey(data) {
       return data.keys().hasAll(['lessonId', 'answers', 'updatedAt'])
-        && data.keys().hasOnly(['lessonId', 'answers', 'gradingNotes', 'updatedAt'])
+        && data.keys().hasOnly(['lessonId', 'answers', 'gradingNotes', 'juniorAnswers', 'juniorGradingNotes', 'seniorAnswers', 'seniorGradingNotes', 'updatedAt'])
         && data.lessonId is string && isValidId(data.lessonId)
         && data.answers is list && data.answers.size() <= 30
         && isOptString(data, 'gradingNotes', 2000)
+        && isOptList(data, 'juniorAnswers', 30)
+        && isOptString(data, 'juniorGradingNotes', 2000)
+        && isOptList(data, 'seniorAnswers', 30)
+        && isOptString(data, 'seniorGradingNotes', 2000)
         && data.updatedAt is timestamp;
     }
 

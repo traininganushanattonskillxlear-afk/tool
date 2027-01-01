@@ -432,9 +432,15 @@ export function buildCredentialsShareMessage(params: {
   ];
   if (params.registerNumber) lines.push(`Register No: ${params.registerNumber}`);
   if (params.schoolName) lines.push(`School: ${params.schoolName}`);
-  lines.push(`Class: ${params.className}`);
+  const isSeniorStd = /(?:7|8|9|10)/.test(params.className || '');
+  const stdGroupLabel = isStudent
+    ? isSeniorStd
+      ? 'Std 7–10 Assignments'
+      : 'Std 4–6 Assignments'
+    : '';
+  lines.push(`Class / Std: ${params.className}${stdGroupLabel ? ` (${stdGroupLabel})` : ''}`);
   lines.push(`${isStudent ? 'Student Portal Link' : 'Login Link'}: ${url}`);
-  lines.push(`Username: ${params.username || params.email}`);
+  lines.push(`Username: ${params.username || params.registerNumber || params.email}`);
   if (params.password) {
     lines.push(`Password: ${params.password}`);
   } else {
@@ -442,7 +448,7 @@ export function buildCredentialsShareMessage(params: {
   }
   lines.push('');
   if (isStudent) {
-    lines.push('Open the link above and sign in with your Username and Password.');
+    lines.push('Open the link above on any phone, tablet, or computer and sign in with your Username and Password to access your Course Overview and Assignments.');
   } else {
     lines.push('Click "Start Learning" → Admin / Staff Login and enter your email and password.');
     lines.push('Note: Verify your email inbox once to activate Teacher Panel access.');

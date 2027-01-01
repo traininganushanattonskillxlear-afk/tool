@@ -37,6 +37,7 @@ import {
   resolveAssignmentForBand,
 } from '../lib/assignmentLevels.ts';
 import { buildWhatsAppHref } from '../lib/adminUserProvisioning.ts';
+import { mergeClassesWithDefaults } from '../lib/classOptions.ts';
 import {
   buildWeeklyWeekendSummary,
   buildWeekendAttendanceWhatsAppMessage,
@@ -62,6 +63,7 @@ import {
 import {
   getLessonSessionPlan,
   getLessonTeachingStatus,
+  getQuizByLevel,
   hasRealPracticalLab,
   withSessionMeta,
 } from '../lib/sessionPlanUtils.ts';
@@ -166,13 +168,28 @@ export function StudentPortal({
     }
   }, [storeKey]);
 
+  const allClasses = useMemo(() => mergeClassesWithDefaults(classes), [classes]);
+  const enrolledClassId = studentDirEntry?.classId || profile.classId || '';
+
   const [selectedClassId, setSelectedClassId] = useState<string>(
-    saved.selectedClassId || profile.classId || classes[0]?.id || 'class_4'
+    !isStaff && enrolledClassId
+      ? enrolledClassId
+      : saved.selectedClassId || enrolledClassId || allClasses[0]?.id || 'class_4'
   );
+
+  // Real student accounts always follow their registered standard across all devices
+  useEffect(() => {
+    if (!isStaff && enrolledClassId) {
+      setSelectedClassId(enrolledClassId);
+    }
+  }, [isStaff, enrolledClassId]);
+
   const effectiveClassId =
-    classes.length === 0 || classes.some((c) => c.id === selectedClassId)
-      ? selectedClassId
-      : classes[0]?.id || selectedClassId;
+    !isStaff && enrolledClassId
+      ? enrolledClassId
+      : allClasses.length === 0 || allClasses.some((c) => c.id === selectedClassId)
+        ? selectedClassId
+        : allClasses[0]?.id || selectedClassId;
   const classSubjects = useMemo(
     () => subjects.filter((s) => s.classId === effectiveClassId),
     [subjects, effectiveClassId]
@@ -322,11 +339,32 @@ export function StudentPortal({
       ? Math.round((totalAttendedCount / liveAttendance.length) * 100)
       : null;
   const studentClassLabel =
-    classes.find((c) => c.id === (studentDirEntry?.classId || profile.classId || effectiveClassId))
-      ?.className || classes.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
-  const studentBand = getAssignmentBandForClass(studentClassLabel);
+    allClasses.find((c) => c.id === (studentDirEntry?.classId || profile.classId || effectiveClassId))
+      ?.className || allClasses.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
+  const activeViewClassLabel =
+    allClasses.find((c) => c.id === effectiveClassId)?.className || studentClassLabel;
+  const studentBand = getAssignmentBandForClass(isStaff ? activeViewClassLabel : studentClassLabel);
   const studentBandLabel = getAssignmentBandLabel(studentBand);
   const studentBandShort = getAssignmentBandShortLabel(studentBand);
+
+  const getStudentQuizInfo = (lesson: Lesson) => {
+    const q = getQuizByLevel(lesson);
+    const wantsAdvanced = studentBand === 'senior';
+    const hasSenior = q.advanced.length > 0;
+    const hasBasic = q.basic.length > 0;
+    const effectiveLevel: 'basic' | 'advanced' = wantsAdvanced && hasSenior ? 'advanced' : 'basic';
+    const questions = effectiveLevel === 'advanced' ? q.advanced : q.basic;
+    const usingFallback = wantsAdvanced && !hasSenior && hasBasic;
+    const shortLabel = effectiveLevel === 'advanced' ? 'Std 7–10 Quiz' : usingFallback ? 'Foundation Quiz' : 'Std 4–6 Quiz';
+    return {
+      level: effectiveLevel,
+      questions,
+      count: questions.length,
+      totalCount: q.all.length,
+      usingFallback,
+      shortLabel,
+    };
+  };
 
   const getAttendanceBadgeClass = (status?: AttendanceStatus | null) => {
     if (status === 'present') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
@@ -343,17 +381,36 @@ export function StudentPortal({
   const hasLessonNotes = (l: Lesson) => Boolean(l.hook || l.detailedExplanation || l.definition);
 
   const publishedLessons = useMemo(
-    () => lessons.filter((l) => l.status === 'published' || l.status === 'ready' || isStaff),
+    () =>
+      lessons.filter(
+        (l) => l.status === 'published' || l.status === 'ready' || l.status === 'updated' || isStaff
+      ),
     [lessons, isStaff]
   );
 
-  const currentLessons = useMemo(
+  const exactClassLessons = useMemo(
     () =>
       publishedLessons
         .filter((l) => l.classId === effectiveClassId && (!effectiveSubjectId || l.subjectId === effectiveSubjectId))
         .sort((a, b) => a.dayNumber - b.dayNumber || a.title.localeCompare(b.title)),
     [publishedLessons, effectiveClassId, effectiveSubjectId]
   );
+
+  // If a standard (e.g., Class 7, 8, or 9) doesn't have its own separate uploaded syllabus yet,
+  // share the published curriculum lessons and map them to that standard's assignment tier (Std 7–10).
+  const usingSharedCurriculum = exactClassLessons.length === 0 && publishedLessons.length > 0;
+  const currentLessons = useMemo(() => {
+    if (exactClassLessons.length > 0) return exactClassLessons;
+    const dedup = new Map<string, Lesson>();
+    const sorted = [...publishedLessons].sort(
+      (a, b) => a.dayNumber - b.dayNumber || a.title.localeCompare(b.title)
+    );
+    for (const l of sorted) {
+      const key = `${l.dayNumber}_${l.title.trim().toLowerCase()}`;
+      if (!dedup.has(key)) dedup.set(key, l);
+    }
+    return Array.from(dedup.values());
+  }, [exactClassLessons, publishedLessons]);
 
   const saturdayLessons = useMemo(
     () => currentLessons.filter((l) => getLessonWeekendLabel(l) === 'Saturday'),
@@ -397,12 +454,26 @@ export function StudentPortal({
 
   const classifiedLessons = useMemo(
     () =>
-      currentLessons.map((l) => ({
-        lesson: l,
-        track: classifyLessonTrack(l, chapterMap.get(l.chapterId)),
-      })),
+      currentLessons
+        .map((l) => ({
+          lesson: l,
+          track: classifyLessonTrack(l, chapterMap.get(l.chapterId)),
+        }))
+        .sort((a, b) => {
+          const trackA = a.track.trackId === 'ai_explorer' ? 1 : 2;
+          const trackB = b.track.trackId === 'ai_explorer' ? 1 : 2;
+          if (trackA !== trackB) return trackA - trackB;
+          // Within AI Explorer keep Basic Introduction -> AI Tools in Admin day order.
+          // Within AI Creator keep exact Admin day-wise order directly after AI Explorer/AI Tools.
+          if (trackA === 1 && a.track.stageOrder !== b.track.stageOrder) {
+            return a.track.stageOrder - b.track.stageOrder;
+          }
+          return a.lesson.dayNumber - b.lesson.dayNumber || a.lesson.title.localeCompare(b.lesson.title);
+        }),
     [currentLessons, chapterMap]
   );
+
+  const orderedLessons = useMemo(() => classifiedLessons.map((x) => x.lesson), [classifiedLessons]);
 
   const explorerItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_explorer');
   const creatorItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_creator');
@@ -421,7 +492,7 @@ export function StudentPortal({
   const todayLesson =
     explorerItems.find((x) => !isTrackItemDone(x.lesson))?.lesson ||
     creatorItems.find((x) => !isTrackItemDone(x.lesson))?.lesson ||
-    currentLessons[0] ||
+    orderedLessons[0] ||
     null;
 
   const globalSearchMatches = useMemo(() => {
@@ -509,15 +580,18 @@ export function StudentPortal({
 
   const handleDownloadQuiz = async (lesson: Lesson, withAnswers: boolean) => {
     setDownloadError(null);
-    setDownloadingId(`${withAnswers ? 'quizqa' : 'quizq'}_${lesson.id}`);
+    const allowAnswers = Boolean(withAnswers && showStaffActions);
+    setDownloadingId(`${allowAnswers ? 'quizqa' : 'quizq'}_${lesson.id}`);
     try {
-      if (!lesson.quizQuestions?.length) {
+      const qInfo = getStudentQuizInfo(lesson);
+      if (!qInfo.totalCount) {
         setDownloadError(`Quiz questions are not prepared for Day ${lesson.dayNumber} yet.`);
         return;
       }
-      const cls = classes.find((c) => c.id === lesson.classId)?.className || 'Class 4';
+      const displayCls = isStaff ? activeViewClassLabel : studentClassLabel;
       const sub = subjects.find((s) => s.id === lesson.subjectId)?.subjectName || 'AI';
-      await downloadQuizPdf(lesson, cls, sub, withAnswers);
+      const levelFilter: 'all' | 'basic' | 'advanced' = showStaffActions ? 'all' : qInfo.level;
+      await downloadQuizPdf(lesson, displayCls, sub, allowAnswers, levelFilter);
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : 'Could not download Quiz PDF.');
     } finally {
@@ -546,10 +620,11 @@ export function StudentPortal({
         setDownloadError(`Answer key is not available for Day ${lesson.dayNumber} yet.`);
         return;
       }
+      const displayCls = isStaff ? activeViewClassLabel : studentClassLabel;
       await downloadAssignmentPdf(
         lesson,
         resolved.assignment,
-        cls,
+        displayCls,
         sub,
         allowAnswers ? resolved.answerKey : null,
         allowAnswers,
@@ -600,10 +675,10 @@ export function StudentPortal({
     return (
       <LessonViewer
         lesson={activeLesson}
-        classNameLabel={clsLabel}
+        classNameLabel={isStaff ? activeViewClassLabel : studentClassLabel}
         subjectNameLabel={subLabel}
         chapterLessons={currentLessons.filter((l) => l.chapterId === activeLesson.chapterId)}
-        allSubjectLessons={currentLessons}
+        allSubjectLessons={orderedLessons}
         onSelectLesson={(lessonId, nextTab) => openLesson(lessonId, nextTab)}
         actorName={profile.name}
         totalDaysInSubject={currentLessons.length || 1}
@@ -612,7 +687,7 @@ export function StudentPortal({
         studentId={profile.uid}
         isStaff={isStaff}
         studentOnly={studentOnly}
-        studentStdLabel={studentClassLabel}
+        studentStdLabel={isStaff ? activeViewClassLabel : studentClassLabel}
         initialTab={sanitizeTab(activeLessonTab)}
         onTabChange={(next) => setActiveLessonTab(sanitizeTab(next))}
         onBack={() => setActiveLessonId(null)}
@@ -660,8 +735,8 @@ export function StudentPortal({
     );
   }
 
-  const selectedClassName = classes.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
-  const selectedSubjectName = classSubjects.find((s) => s.id === effectiveSubjectId)?.subjectName || 'No subject yet';
+  const selectedClassName = allClasses.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
+  const selectedSubjectName = classSubjects.find((s) => s.id === effectiveSubjectId)?.subjectName || (usingSharedCurriculum ? 'AI Courses (Shared)' : 'No subject yet');
 
   return (
     <div className="space-y-6">
@@ -669,26 +744,42 @@ export function StudentPortal({
       {activeNav !== 'profile' && (
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <label className="text-xs font-medium text-slate-500">Select Class</label>
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-              {classes.length === 0 ? (
-                <span className="px-3 py-1 text-xs text-slate-500">No classes available yet</span>
-              ) : (
-                classes.map((cls) => (
-                  <button
-                    key={cls.id}
-                    onClick={() => void handleSaveClass(cls.id)}
-                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      effectiveClassId === cls.id
-                        ? 'bg-white text-[#0B1B4A] shadow-sm'
-                        : 'text-slate-600 hover:text-[#0B1B4A]'
-                    }`}
-                  >
-                    {cls.className}
-                  </button>
-                ))
-              )}
-            </div>
+            {isStaff ? (
+              <>
+                <label className="text-xs font-medium text-slate-500">Preview Standard</label>
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  {allClasses.map((cls) => (
+                    <button
+                      key={cls.id}
+                      onClick={() => void handleSaveClass(cls.id)}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        effectiveClassId === cls.id
+                          ? 'bg-white text-[#0B1B4A] shadow-sm'
+                          : 'text-slate-600 hover:text-[#0B1B4A]'
+                      }`}
+                    >
+                      {cls.className}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-500">Your Standard:</span>
+                <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-[#0B1B4A] text-white">
+                  {studentClassLabel}
+                </span>
+                <span
+                  className={`px-2 py-1 text-[11px] font-bold rounded-lg border ${
+                    studentBand === 'junior'
+                      ? 'bg-sky-50 text-[#0284C7] border-sky-200'
+                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                  }`}
+                >
+                  {studentBandLabel}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -702,7 +793,7 @@ export function StudentPortal({
               className="px-3 py-1.5 text-xs font-medium bg-[#F8FAFC] border border-slate-200 rounded-lg text-[#0B1B4A] focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30"
             >
               {classSubjects.length === 0 ? (
-                <option value="">No subjects available</option>
+                <option value="">{usingSharedCurriculum ? 'AI Courses (Shared)' : 'No subjects available'}</option>
               ) : (
                 classSubjects.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -1291,7 +1382,12 @@ export function StudentPortal({
                 {explorerItems[0] ? (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     {(() => {
-                      const nextExp = explorerItems.find((x) => !isTrackItemDone(x.lesson))?.lesson || explorerItems[0].lesson;
+                      const basicIntroItems = explorerItems.filter((x) => x.track.stageId === 'basic_intro');
+                      const nextExp =
+                        explorerItems.find((x) => !isTrackItemDone(x.lesson))?.lesson ||
+                        basicIntroItems[0]?.lesson ||
+                        explorerItems[0].lesson;
+                      const expQuiz = getStudentQuizInfo(nextExp);
                       return (
                         <>
                           <button
@@ -1312,13 +1408,15 @@ export function StudentPortal({
                             type="button"
                             onClick={() => openLesson(nextExp.id, 'quiz')}
                             className="px-2.5 py-1.5 text-[11px] font-semibold border border-amber-300 bg-amber-50 text-amber-900 rounded-md hover:bg-amber-100 cursor-pointer"
+                            title={`Open ${expQuiz.shortLabel} for Day ${nextExp.dayNumber}`}
                           >
-                            Quiz
+                            Quiz{expQuiz.count > 0 ? ` (${expQuiz.count})` : ''}
                           </button>
                           <button
                             type="button"
                             onClick={() => openLesson(nextExp.id, 'assignment')}
                             className="px-2.5 py-1.5 text-[11px] font-semibold border border-slate-200 text-slate-700 bg-white rounded-md hover:bg-slate-50 cursor-pointer"
+                            title={`Open ${studentBandShort} Assignment for Day ${nextExp.dayNumber}`}
                           >
                             Assignment
                           </button>
@@ -1415,24 +1513,31 @@ export function StudentPortal({
           {/* Upcoming Lessons List */}
           <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
             <div className="px-5 sm:px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-[#0B1B4A]">
-                Day-Wise Lessons ({selectedClassName} · {selectedSubjectName})
-              </h3>
+              <div>
+                <h3 className="font-display text-base font-bold text-[#0B1B4A]">
+                  Day-Wise Content ({selectedClassName} · {selectedSubjectName})
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Ordered from Admin Panel: <strong>1. AI Explorer</strong> first → <strong>2. AI Creator</strong> after ({orderedLessons.length || 0} days)
+                </p>
+              </div>
               <button
                 onClick={() => onChangeNav('curriculum')}
                 className="text-xs font-medium text-[#0284C7] hover:underline cursor-pointer"
               >
-                View All
+                View Full Course
               </button>
             </div>
-            {currentLessons.length === 0 ? (
+            {orderedLessons.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
                 No lessons published for this selection yet.
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {currentLessons.slice(0, 6).map((l) => {
+                {orderedLessons.map((l) => {
                   const p = progressMap.get(l.id);
+                  const trackInfo = classifyLessonTrack(l, chapterMap.get(l.chapterId));
+                  const qInfo = getStudentQuizInfo(l);
                   const stateLabel =
                     p?.status === 'completed'
                       ? 'Completed'
@@ -1449,7 +1554,23 @@ export function StudentPortal({
                         <span className="font-mono text-xs font-medium text-[#0284C7] tabular-nums w-12 shrink-0">
                           Day {l.dayNumber}
                         </span>
-                        <div className="min-w-0">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                trackInfo.trackId === 'ai_creator'
+                                  ? 'bg-orange-50 text-[#F15A29]'
+                                  : 'bg-sky-50 text-[#0284C7]'
+                              }`}
+                            >
+                              {trackInfo.trackLabel} · {trackInfo.stageLabel}
+                            </span>
+                            {qInfo.count > 0 && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                {qInfo.shortLabel} · {qInfo.count} Qs
+                              </span>
+                            )}
+                          </div>
                           <div className="font-medium text-sm text-[#0B1B4A] truncate">{l.title}</div>
                           <div className="text-xs text-slate-500 truncate">
                             {l.chapterName}
@@ -1490,7 +1611,7 @@ export function StudentPortal({
                 Course Overview — {selectedClassName}
               </h1>
               <p className="text-xs text-slate-500 mt-1">
-                {selectedSubjectName} · Ordered path: <strong>1. AI Explorer</strong> (Basic Introduction → Basic to Advanced AI Tools) → <strong>2. AI Creator</strong> (Python → AI Projects)
+                {selectedSubjectName} · Ordered from Admin Panel: <strong>1. AI Explorer</strong> (Basic Introduction → AI Tools) completed first, then <strong>2. AI Creator</strong> starts in exact Admin day-wise order.
               </p>
             </div>
             <span className="text-xs font-mono text-[#0284C7] tabular-nums">
@@ -1612,6 +1733,7 @@ export function StudentPortal({
             <div className="space-y-6">
               {COURSE_TRACKS.map((track) => {
                 const trackItems = classifiedLessons.filter((x) => x.track.trackId === track.id);
+                if (trackItems.length === 0) return null;
                 const isCreatorPending = track.id === 'ai_creator' && !explorerFinished;
                 return (
                   <div key={track.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
@@ -1622,7 +1744,11 @@ export function StudentPortal({
                           {track.badge}
                         </div>
                         <h2 className="font-display text-lg font-bold text-[#0B1B4A] mt-0.5">{track.name}</h2>
-                        <p className="text-xs text-slate-500">{track.subtitle}</p>
+                        <p className="text-xs text-slate-500">
+                          {track.id === 'ai_explorer'
+                            ? 'Complete all days here first (Basic Introduction → AI Tools) in Admin day-wise order.'
+                            : 'Starts directly after AI Explorer in exact Admin Panel day-wise order.'}
+                        </p>
                       </div>
                       <span className="text-xs text-slate-500 tabular-nums">
                         {trackItems.length} day{trackItems.length === 1 ? '' : 's'} · {trackItems.length * 2} hrs
@@ -1632,113 +1758,112 @@ export function StudentPortal({
                     {isCreatorPending && (
                       <div className="px-6 py-3 bg-amber-50/70 border-b border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
                         <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                        Finish all <strong>AI Explorer</strong> sessions ({explorerItems.length - explorerDoneCount} remaining) before starting <strong>AI Creator (Python &amp; AI Projects)</strong>.
+                        Complete all <strong>AI Explorer</strong> days first ({explorerItems.length - explorerDoneCount} remaining) before starting <strong>AI Creator</strong>.
                       </div>
                     )}
 
                     <div className="divide-y divide-slate-100">
-                      {track.stages.map((stage) => {
-                        const stageItems = trackItems
-                          .filter((x) => x.track.stageId === stage.id)
-                          .sort((a, b) => a.lesson.dayNumber - b.lesson.dayNumber);
-                        if (stageItems.length === 0) return null;
+                      {trackItems.map(({ lesson: l, track: trackInfo }) => {
+                        const p = progressMap.get(l.id);
+                        const tStatus = getLessonTeachingStatus(l);
+                        const plan = getLessonSessionPlan(l);
+                        const notesReady = hasLessonNotes(l);
+                        const qInfo = getStudentQuizInfo(l);
+                        const statusLabel =
+                          tStatus === 'completed' || p?.status === 'completed'
+                            ? 'Completed ✓'
+                            : p?.assignmentSubmitted
+                              ? 'Submitted ✓'
+                              : p?.theoryCompleted
+                                ? 'Notes done ✓'
+                                : p?.pptViewed
+                                  ? 'PPT viewed'
+                                  : 'On-Process';
                         return (
-                          <div key={stage.id} className="divide-y divide-slate-100">
-                            <div className="px-6 py-3 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2">
-                              <div>
-                                <div className="text-[11px] font-mono font-semibold text-slate-500">
-                                  Stage {stage.chapterNumber} · {stage.label}
-                                </div>
-                                <h3 className="font-display text-sm font-bold text-[#0B1B4A]">
-                                  {stage.chapterName}
-                                </h3>
+                          <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/60">
+                            <div className="min-w-0 max-w-2xl space-y-1">
+                              <div className="text-xs font-mono text-[#0284C7] tabular-nums flex flex-wrap items-center gap-2">
+                                <span className="font-bold">Day {l.dayNumber} · 2 hrs</span>
+                                <span
+                                  className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                    trackInfo.trackId === 'ai_creator'
+                                      ? 'bg-orange-50 text-[#F15A29]'
+                                      : 'bg-sky-50 text-[#0284C7]'
+                                  }`}
+                                >
+                                  {trackInfo.stageLabel}
+                                </span>
+                                <span
+                                  className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                    tStatus === 'completed' || p?.status === 'completed'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-amber-50 text-amber-800'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                                {notesReady && (
+                                  <span className="font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-[#0284C7] border border-sky-200">
+                                    Notes Ready
+                                  </span>
+                                )}
+                                {qInfo.count > 0 && (
+                                  <span
+                                    className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                      qInfo.level === 'advanced'
+                                        ? 'bg-orange-50 text-[#F15A29] border-orange-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                    }`}
+                                  >
+                                    {qInfo.shortLabel} · {qInfo.count} Qs
+                                  </span>
+                                )}
                               </div>
-                              <span className="text-xs text-slate-500 tabular-nums">
-                                {stageItems.length} day{stageItems.length === 1 ? '' : 's'}
-                              </span>
+                              <div className="font-medium text-[#0B1B4A]">{l.title}</div>
+                              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                                <Clock className="w-3 h-3 shrink-0 text-slate-400" />
+                                <span className="truncate">
+                                  <strong className="text-[#0284C7]">H1:</strong> {plan.hour1.title} ·{' '}
+                                  <strong className="text-[#F15A29]">H2:</strong> {plan.hour2.title}
+                                </span>
+                              </div>
                             </div>
-
-                            {stageItems.map(({ lesson: l }) => {
-                              const p = progressMap.get(l.id);
-                              const tStatus = getLessonTeachingStatus(l);
-                              const plan = getLessonSessionPlan(l);
-                              const notesReady = hasLessonNotes(l);
-                              const statusLabel =
-                                tStatus === 'completed' || p?.status === 'completed'
-                                  ? 'Completed ✓'
-                                  : p?.assignmentSubmitted
-                                    ? 'Submitted ✓'
-                                    : p?.theoryCompleted
-                                      ? 'Notes done ✓'
-                                      : p?.pptViewed
-                                        ? 'PPT viewed'
-                                        : 'On-Process';
-                              return (
-                                <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-                                  <div className="min-w-0 max-w-2xl space-y-1">
-                                    <div className="text-xs font-mono text-[#0284C7] tabular-nums flex flex-wrap items-center gap-2">
-                                      <span className="font-bold">Day {l.dayNumber} · 2 hrs</span>
-                                      <span
-                                        className={`font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                                          tStatus === 'completed' || p?.status === 'completed'
-                                            ? 'bg-emerald-50 text-emerald-700'
-                                            : 'bg-amber-50 text-amber-800'
-                                        }`}
-                                      >
-                                        {statusLabel}
-                                      </span>
-                                      {notesReady && (
-                                        <span className="font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-[#0284C7] border border-sky-200">
-                                          Notes Ready
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="font-medium text-[#0B1B4A]">{l.title}</div>
-                                    <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                                      <Clock className="w-3 h-3 shrink-0 text-slate-400" />
-                                      <span className="truncate">
-                                        <strong className="text-[#0284C7]">H1:</strong> {plan.hour1.title} ·{' '}
-                                        <strong className="text-[#F15A29]">H2:</strong> {plan.hour2.title}
-                                      </span>
-                                    </div>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <button
-                                      onClick={() => openLesson(l.id, 'theory')}
-                                      className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
-                                    >
-                                      {notesReady ? 'Notes' : 'Lesson'}
-                                    </button>
-                                    {hasRealPracticalLab(l) && (
-                                      <button
-                                        onClick={() => openLesson(l.id, 'practical')}
-                                        className="px-3 py-1.5 text-xs font-medium border border-sky-200 text-[#0284C7] bg-sky-50 rounded-lg hover:bg-sky-100 cursor-pointer"
-                                      >
-                                        Practical
-                                      </button>
-                                    )}
-                                    <button
-                                      onClick={() => openLesson(l.id, 'ppt')}
-                                      className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                    >
-                                      PPT
-                                    </button>
-                                    <button
-                                      onClick={() => openLesson(l.id, 'quiz')}
-                                      className="px-3 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
-                                    >
-                                      Quiz
-                                    </button>
-                                    <button
-                                      onClick={() => openLesson(l.id, 'assignment')}
-                                      className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                    >
-                                      Assignment
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                onClick={() => openLesson(l.id, 'theory')}
+                                className="px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
+                              >
+                                {notesReady ? 'Notes' : 'Lesson'}
+                              </button>
+                              {hasRealPracticalLab(l) && (
+                                <button
+                                  onClick={() => openLesson(l.id, 'practical')}
+                                  className="px-3 py-1.5 text-xs font-medium border border-sky-200 text-[#0284C7] bg-sky-50 rounded-lg hover:bg-sky-100 cursor-pointer"
+                                >
+                                  Practical
+                                </button>
+                              )}
+                              <button
+                                onClick={() => openLesson(l.id, 'ppt')}
+                                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                PPT
+                              </button>
+                              <button
+                                onClick={() => openLesson(l.id, 'quiz')}
+                                className="px-3 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
+                                title={`Open ${qInfo.shortLabel}`}
+                              >
+                                Quiz{qInfo.count > 0 ? ` (${qInfo.count})` : ''}
+                              </button>
+                              <button
+                                onClick={() => openLesson(l.id, 'assignment')}
+                                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                title={`Open ${studentBandShort} Assignment`}
+                              >
+                                Assignment
+                              </button>
+                            </div>
                           </div>
                         );
                       })}
@@ -1751,10 +1876,10 @@ export function StudentPortal({
         </div>
       )}
 
-      {/* ASSIGNMENTS — Exact Admin Day-Wise Order */}
+      {/* ASSIGNMENTS — Track 1 (AI Explorer) First → Track 2 (AI Creator) After, Admin Day-Wise Order */}
       {activeNav === 'assignments' && (
-        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-2xl px-6 py-4 flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Day-Wise Assignments</h1>
@@ -1769,105 +1894,171 @@ export function StudentPortal({
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Showing {studentBandShort} Questions-Only assignments tailored for {studentClassLabel} (Day 1 → Day N order).
+                Showing {studentBandShort} Questions-Only assignments and quizzes fetched from the Admin Panel: <strong>1. AI Explorer</strong> first → <strong>2. AI Creator</strong> after, for {isStaff ? activeViewClassLabel : studentClassLabel}.
+                {usingSharedCurriculum ? ` Using shared course curriculum with ${studentBandShort} questions.` : ''}
               </p>
             </div>
             <span className="text-xs font-semibold text-emerald-700">
-              {currentLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {currentLessons.length} Topics Covered
+              {orderedLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {orderedLessons.length} Topics Covered
             </span>
           </div>
-          {currentLessons.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">No assignments available yet.</div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {currentLessons.map((l) => {
-                const p = progressMap.get(l.id);
-                const weekendDay = getLessonWeekendLabel(l);
-                const covered = getEffectiveTeachingStatus(l) === 'completed';
-                const plan = getLessonSessionPlan(l);
-                return (
-                  <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70">
-                    <div className="space-y-1 min-w-[240px] flex-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
-                        <span className="font-mono font-bold text-[#0284C7]">Day {l.dayNumber}</span>
-                        <span
-                          className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
-                            weekendDay === 'Saturday'
-                              ? 'bg-sky-50 text-[#0284C7]'
-                              : 'bg-orange-50 text-[#F15A29]'
-                          }`}
-                        >
-                          {weekendDay}
-                        </span>
-                        <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 text-slate-700">
-                          {studentBandShort}
-                        </span>
-                        {l.scheduledDate && <span>· {l.scheduledDate}</span>}
-                        {l.chapterName && <span>· {l.chapterName}</span>}
-                      </div>
-                      <div className="font-semibold text-[#0B1B4A]">{l.title} — {studentBandShort} Assignment</div>
-                      <div className="text-[11px] text-slate-500">
-                        Hour 1: {plan.hour1.title} · Hour 2: {plan.hour2.title}
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      {isStaff ? (
-                        <select
-                          value={covered ? 'completed' : 'on_process'}
-                          disabled={updatingCoverageId === l.id}
-                          onChange={(e) =>
-                            void handleToggleTopicCoverage(
-                              l,
-                              e.target.value as TeachingProgressStatus
-                            )
-                          }
-                          className={`px-2 py-1 text-[11px] font-semibold border rounded-lg cursor-pointer ${
-                            covered
-                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                              : 'bg-amber-50 border-amber-300 text-amber-800'
-                          }`}
-                        >
-                          <option value="on_process">Not Covered</option>
-                          <option value="completed">Covered ✓</option>
-                        </select>
-                      ) : (
-                        <span
-                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-md ${
-                            covered
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          {covered ? 'Covered ✓' : 'Not Covered'}
-                        </span>
-                      )}
-                      <span className={`text-xs font-medium ${p?.assignmentSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
-                        {p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
-                      </span>
-                      <button
-                        onClick={() => void handleDownloadAssignment(l, false)}
-                        disabled={downloadingId === `assignq_${l.id}`}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
-                        title={`Download ${studentBandShort} Questions Only PDF`}
-                      >
-                        {downloadingId === `assignq_${l.id}` ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5" />
-                        )}
-                        PDF
-                      </button>
-                      <button
-                        onClick={() => openLesson(l.id, 'assignment')}
-                        className="px-3.5 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
-                      >
-                        {p?.assignmentSubmitted ? 'Review' : 'Start'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+
+          {orderedLessons.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
+              No assignments available yet.
             </div>
+          ) : (
+            COURSE_TRACKS.map((track) => {
+              const trackItems = classifiedLessons.filter((x) => x.track.trackId === track.id);
+              if (trackItems.length === 0) return null;
+              const isCreatorPending = track.id === 'ai_creator' && !explorerFinished;
+              return (
+                <div key={track.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                  <div className="h-1 w-full" style={{ backgroundColor: track.accentHex }} />
+                  <div className="px-6 py-3.5 bg-[#F8FAFC] border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: track.accentHex }}>
+                        {track.badge}
+                      </div>
+                      <h2 className="font-display text-base font-bold text-[#0B1B4A]">{track.name} Assignments</h2>
+                    </div>
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      {trackItems.filter((x) => progressMap.get(x.lesson.id)?.assignmentSubmitted).length} / {trackItems.length} Submitted
+                    </span>
+                  </div>
+                  {isCreatorPending && (
+                    <div className="px-6 py-2.5 bg-amber-50/70 border-b border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      Complete all <strong>AI Explorer</strong> days first ({explorerItems.length - explorerDoneCount} remaining) before starting <strong>AI Creator</strong> assignments.
+                    </div>
+                  )}
+                  <div className="divide-y divide-slate-100">
+                    {trackItems.map(({ lesson: l, track: trackInfo }) => {
+                      const p = progressMap.get(l.id);
+                      const weekendDay = getLessonWeekendLabel(l);
+                      const covered = getEffectiveTeachingStatus(l) === 'completed';
+                      const plan = getLessonSessionPlan(l);
+                      const isBasicIntro = trackInfo.stageId === 'basic_intro';
+                      const qInfo = getStudentQuizInfo(l);
+                      return (
+                        <div key={l.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70">
+                          <div className="space-y-1 min-w-[240px] flex-1">
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
+                              <span className="font-mono font-bold text-[#0284C7]">Day {l.dayNumber}</span>
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                                  weekendDay === 'Saturday'
+                                    ? 'bg-sky-50 text-[#0284C7]'
+                                    : 'bg-orange-50 text-[#F15A29]'
+                                }`}
+                              >
+                                {weekendDay}
+                              </span>
+                              {isBasicIntro ? (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                  Basic Intro
+                                </span>
+                              ) : (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded ${
+                                    trackInfo.trackId === 'ai_creator'
+                                      ? 'bg-orange-50 text-[#F15A29]'
+                                      : 'bg-sky-50 text-[#0284C7]'
+                                  }`}
+                                >
+                                  {trackInfo.stageLabel}
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 text-slate-700">
+                                {studentBandShort}
+                              </span>
+                              {qInfo.count > 0 && (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                    qInfo.level === 'advanced'
+                                      ? 'bg-orange-50 text-[#F15A29] border-orange-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {qInfo.shortLabel} · {qInfo.count} Qs
+                                </span>
+                              )}
+                              {l.scheduledDate && <span>· {l.scheduledDate}</span>}
+                              {l.chapterName && <span>· {l.chapterName}</span>}
+                            </div>
+                            <div className="font-semibold text-[#0B1B4A]">{l.title} — {studentBandShort} Assignment</div>
+                            <div className="text-[11px] text-slate-500">
+                              Hour 1: {plan.hour1.title} · Hour 2: {plan.hour2.title}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3">
+                            {isStaff ? (
+                              <select
+                                value={covered ? 'completed' : 'on_process'}
+                                disabled={updatingCoverageId === l.id}
+                                onChange={(e) =>
+                                  void handleToggleTopicCoverage(
+                                    l,
+                                    e.target.value as TeachingProgressStatus
+                                  )
+                                }
+                                className={`px-2 py-1 text-[11px] font-semibold border rounded-lg cursor-pointer ${
+                                  covered
+                                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                    : 'bg-amber-50 border-amber-300 text-amber-800'
+                                }`}
+                              >
+                                <option value="on_process">Not Covered</option>
+                                <option value="completed">Covered ✓</option>
+                              </select>
+                            ) : (
+                              <span
+                                className={`px-2 py-0.5 text-[11px] font-semibold rounded-md ${
+                                  covered
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {covered ? 'Covered ✓' : 'Not Covered'}
+                              </span>
+                            )}
+                            <span className={`text-xs font-medium ${p?.assignmentSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
+                              {p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
+                            </span>
+                            <button
+                              onClick={() => openLesson(l.id, 'quiz')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
+                              title={`Open ${qInfo.shortLabel}`}
+                            >
+                              Quiz{qInfo.count > 0 ? ` (${qInfo.count})` : ''}
+                            </button>
+                            <button
+                              onClick={() => void handleDownloadAssignment(l, false)}
+                              disabled={downloadingId === `assignq_${l.id}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                              title={`Download ${studentBandShort} Questions Only PDF`}
+                            >
+                              {downloadingId === `assignq_${l.id}` ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              PDF
+                            </button>
+                            <button
+                              onClick={() => openLesson(l.id, 'assignment')}
+                              className="px-3.5 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
+                            >
+                              {p?.assignmentSubmitted ? 'Review' : 'Start'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
       )}
@@ -2157,7 +2348,7 @@ export function StudentPortal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {currentLessons.map((l) => {
+                      {orderedLessons.map((l) => {
                         const p = progressMap.get(l.id);
                         return (
                           <tr
@@ -2289,10 +2480,31 @@ export function StudentPortal({
             <div className="p-10 text-center text-sm text-slate-500">No downloadable lessons yet.</div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {currentLessons.map((l) => (
+              {orderedLessons.map((l) => {
+                const isBasicIntro = classifyLessonTrack(l, chapterMap.get(l.chapterId)).stageId === 'basic_intro';
+                const qInfo = getStudentQuizInfo(l);
+                return (
                 <div key={l.id} className="px-6 py-4 flex flex-col gap-3">
-                  <div>
-                    <div className="font-mono text-xs text-[#0284C7] tabular-nums">Day {l.dayNumber}</div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#0284C7] tabular-nums">
+                      <span>Day {l.dayNumber}</span>
+                      {isBasicIntro && (
+                        <span className="font-sans px-1.5 py-0.5 text-[10px] font-bold rounded bg-violet-50 text-violet-700 border border-violet-200">
+                          Basic Intro
+                        </span>
+                      )}
+                      {qInfo.count > 0 && (
+                        <span
+                          className={`font-sans px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                            qInfo.level === 'advanced'
+                              ? 'bg-orange-50 text-[#F15A29] border-orange-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {qInfo.shortLabel} · {qInfo.count} Qs
+                        </span>
+                      )}
+                    </div>
                     <div className="font-medium text-[#0B1B4A]">{l.title}</div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -2312,7 +2524,7 @@ export function StudentPortal({
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-60"
                     >
                       {downloadingId === `quizq_${l.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                      Quiz (Questions)
+                      {showStaffActions ? 'Quiz (Questions)' : `${qInfo.shortLabel} (Q)`}
                     </button>
                     {showStaffActions && (
                       <button
@@ -2362,7 +2574,8 @@ export function StudentPortal({
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

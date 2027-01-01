@@ -509,6 +509,8 @@ export function classifyLessonTrack(
   const isExplicitCreator = /\bai\s*creator\b/.test(haystack);
   const isExplicitExplorer = /\bai\s*explorer\b/.test(haystack);
 
+  const explicitChapterNum = lesson.chapterNumber || chapter?.chapterNumber || 0;
+
   if (isExplicitCreator && isProject) {
     return {
       trackId: 'ai_creator',
@@ -518,13 +520,14 @@ export function classifyLessonTrack(
       stageOrder: 4,
     };
   }
-  if (isExplicitCreator || isPython) {
+  if (isExplicitCreator || isPython || explicitChapterNum === 3 || explicitChapterNum >= 4) {
+    const projectStage = isProject || explicitChapterNum >= 4;
     return {
       trackId: 'ai_creator',
-      stageId: isProject ? 'ai_creator_projects' : 'python_foundations',
+      stageId: projectStage ? 'ai_creator_projects' : 'python_foundations',
       trackLabel: 'AI Creator',
-      stageLabel: isProject ? 'Python + AI Projects' : 'Python Foundations',
-      stageOrder: isProject ? 4 : 3,
+      stageLabel: projectStage ? 'Python + AI Projects' : 'Python Foundations',
+      stageOrder: projectStage ? 4 : 3,
     };
   }
   if (isProject && !isExplicitExplorer) {
@@ -536,7 +539,7 @@ export function classifyLessonTrack(
       stageOrder: 4,
     };
   }
-  if (isTools) {
+  if (isTools || explicitChapterNum === 2) {
     return {
       trackId: 'ai_explorer',
       stageId: 'ai_tools',

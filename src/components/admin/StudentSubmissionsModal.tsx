@@ -179,8 +179,8 @@ export function StudentSubmissionsModal({
                 ) : (
                   sortedProgress.map((p) => {
                     const lesson = lessons.find((l) => l.id === p.lessonId);
-                    const responses = Object.entries(p.assignmentResponses || {}).filter(([, val]) =>
-                      String(val || '').trim()
+                    const responses = Object.entries(p.assignmentResponses || {}).filter(([k, val]) =>
+                      !k.startsWith('_') && String(val || '').trim()
                     );
                     return (
                       <div

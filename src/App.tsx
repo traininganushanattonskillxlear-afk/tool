@@ -271,6 +271,12 @@ function WorkspaceApp() {
     }
   }, [authReady, firebaseUser, profile, loadWorkspaceData]);
 
+  useEffect(() => {
+    if (authReady && firebaseUser && profile && isStaff && adminNav === 'assignment_submissions') {
+      void loadWorkspaceData();
+    }
+  }, [adminNav, authReady, firebaseUser, profile, isStaff, loadWorkspaceData]);
+
   // Keep multiple devices/tabs (including deployed Vercel app) synced without heavy real-time listeners
   useEffect(() => {
     if (!authReady || !firebaseUser || !profile) return;
@@ -332,6 +338,7 @@ function WorkspaceApp() {
     { key: 'classes_subjects', label: 'Classes & Subjects', icon: GraduationCap },
     { key: 'student_register', label: 'Student Register', icon: UserPlus },
     { key: 'view_student_register', label: 'View Student Register', icon: ClipboardList },
+    { key: 'assignment_submissions', label: 'Submissions', icon: ClipboardCheck },
     { key: 'attendance', label: 'Attendance', icon: CalendarCheck2 },
     { key: 'certificate', label: 'Certificate', icon: Award },
     { key: 'video_guide', label: 'Video Guide', icon: Film },

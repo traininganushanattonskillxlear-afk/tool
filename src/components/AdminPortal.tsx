@@ -112,6 +112,7 @@ import { ChangePasswordModal } from './admin/ChangePasswordModal.tsx';
 import { LessonEditorModal } from './admin/LessonEditorModal.tsx';
 import { ShareCredentialsModal } from './admin/ShareCredentialsModal.tsx';
 import { StudentRegisterPanel } from './admin/StudentRegisterPanel.tsx';
+import { AssignmentSubmissionsPanel } from './admin/AssignmentSubmissionsPanel.tsx';
 import { StudentSubmissionsModal } from './admin/StudentSubmissionsModal.tsx';
 import { ViewStudentRegisterPanel } from './admin/ViewStudentRegisterPanel.tsx';
 import {
@@ -129,6 +130,7 @@ export type AdminNavKey =
   | 'classes_subjects'
   | 'student_register'
   | 'view_student_register'
+  | 'assignment_submissions'
   | 'attendance'
   | 'certificate'
   | 'video_guide'
@@ -2042,6 +2044,18 @@ export function AdminPortal({
           }}
           allProgress={allProgress}
           lessons={lessons}
+        />
+      )}
+
+      {/* SUBMITTED ASSIGNMENTS (Name, Std, Questions & Answers across all devices) */}
+      {activeNav === 'assignment_submissions' && (
+        <AssignmentSubmissionsPanel
+          classes={classes}
+          lessons={lessons}
+          users={users}
+          studentDirectory={studentDirectory}
+          allProgress={allProgress}
+          onRefresh={onRefreshAll}
         />
       )}
 

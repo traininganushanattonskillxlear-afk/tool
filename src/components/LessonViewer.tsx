@@ -75,7 +75,6 @@ import {
   getLessonTeachingStatus,
   getQuizByLevel,
   hasRealPracticalLab,
-  isHigherGradeClass,
   mergePracticalPreservingMeta,
   withSessionMeta,
 } from '../lib/sessionPlanUtils.ts';
@@ -191,10 +190,12 @@ export function LessonViewer({
   const [copiedScript, setCopiedScript] = useState(false);
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
-  const [quizLevelTab, setQuizLevelTab] = useState<'basic' | 'advanced' | 'all'>(() =>
-    isHigherGradeClass(classNameLabel) ? 'advanced' : 'basic'
-  );
   const studentLockedBand: AssignmentBand = getAssignmentBandForClass(studentStdLabel || classNameLabel);
+  const studentLockedQuizLevel: 'basic' | 'advanced' =
+    studentLockedBand === 'senior' ? 'advanced' : 'basic';
+  const [quizLevelTab, setQuizLevelTab] = useState<'basic' | 'advanced' | 'all'>(() =>
+    studentLockedQuizLevel
+  );
   const [assignmentBandTab, setAssignmentBandTab] = useState<AssignmentBand>(() =>
     getAssignmentBandForClass(studentStdLabel || classNameLabel)
   );
@@ -216,7 +217,9 @@ export function LessonViewer({
     setQuizAnswers({});
     setQuizSubmitted(false);
     setTeachingStatusOverride(null);
-    setAssignmentBandTab(getAssignmentBandForClass(studentStdLabel || classNameLabel));
+    const nextBand = getAssignmentBandForClass(studentStdLabel || classNameLabel);
+    setAssignmentBandTab(nextBand);
+    setQuizLevelTab(nextBand === 'senior' ? 'advanced' : 'basic');
     setAssignmentViewMode('questions');
   }, [lesson.id, studentStdLabel, classNameLabel]);
 
@@ -1726,22 +1729,37 @@ export function LessonViewer({
         </div>
       )}
 
-      {/* SECTION 03: QUIZ (2 LEVELS: BASIC + ADVANCED FOR CLASSES 8, 9 & 10) */}
+      {/* SECTION 03: STD-WISE QUIZ (STD 4–6 BASIC + STD 7–10 ADVANCED) */}
       {(tab === 'all' || tab === 'quiz') && (() => {
-        const effectiveLevel: 'basic' | 'advanced' | 'all' =
-          quizGroups.advanced.length === 0 ? 'basic' : quizLevelTab;
+        const preferredStudentLevel: 'basic' | 'advanced' = studentLockedQuizLevel;
+        const effectiveLevel: 'basic' | 'advanced' | 'all' = isRestrictedStudent
+          ? preferredStudentLevel === 'advanced' && quizGroups.advanced.length > 0
+            ? 'advanced'
+            : 'basic'
+          : quizGroups.advanced.length === 0
+            ? 'basic'
+            : quizLevelTab;
         const activeQuestions =
           effectiveLevel === 'basic'
             ? quizGroups.basic
             : effectiveLevel === 'advanced'
               ? quizGroups.advanced
               : quizGroups.all;
+        const stdBadgeText =
+          effectiveLevel === 'advanced'
+            ? 'Std 7–10 (Advanced)'
+            : 'Std 4–6 (Basic)';
+        const usingBasicFallbackForSenior =
+          isRestrictedStudent &&
+          preferredStudentLevel === 'advanced' &&
+          quizGroups.advanced.length === 0 &&
+          quizGroups.basic.length > 0;
         const activeLevelLabel =
           effectiveLevel === 'basic'
-            ? 'Basic Level Quiz'
+            ? 'Basic Level (Std 4–6)'
             : effectiveLevel === 'advanced'
-              ? 'Advanced Level Quiz (Classes 8–10)'
-              : 'Combined 2-Level Quiz';
+              ? 'Advanced Level (Std 7–10)'
+              : 'Both Levels (Std 4–6 & Std 7–10)';
         const answeredCount = activeQuestions.filter((q) => quizAnswers[q.id] !== undefined).length;
 
         return (
@@ -1750,11 +1768,30 @@ export function LessonViewer({
               <div className="flex items-center gap-3">
                 <div className="h-6 w-1.5 rounded-full bg-[#FBB03B]" />
                 <div>
-                  <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-                    {tab === 'all' ? '03 · Two-Level Quiz (Basic + Advanced)' : 'Two-Level Quiz (Basic + Advanced)'}
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                      {isRestrictedStudent
+                        ? `${stdBadgeText} Quiz`
+                        : tab === 'all'
+                          ? '03 · Two-Level Quiz (Std 4–6 & Std 7–10)'
+                          : 'Two-Level Quiz (Std 4–6 & Std 7–10)'}
+                    </h2>
+                    {isRestrictedStudent && quizGroups.all.length > 0 && (
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${
+                          effectiveLevel === 'advanced'
+                            ? 'bg-orange-50 text-[#F15A29] border-orange-200'
+                            : 'bg-sky-50 text-[#0284C7] border-sky-200'
+                        }`}
+                      >
+                        {studentStdLabel || classNameLabel}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500">
-                    Basic covers topics &amp; sub-topics · Advanced adds higher-order questions for Classes 8, 9 &amp; 10.
+                    {isRestrictedStudent
+                      ? `Tailored quiz questions for your standard (${studentStdLabel || classNameLabel}).`
+                      : 'Basic (Std 4–6) covers topics & sub-topics · Advanced (Std 7–10) adds higher-order analytical questions.'}
                   </p>
                 </div>
               </div>
@@ -1777,7 +1814,7 @@ export function LessonViewer({
                   <h3 className="font-display font-bold text-[#0B1B4A]">2-Level Quiz not prepared yet</h3>
                   <p className="text-sm text-slate-500 mt-1 max-w-lg mx-auto">
                     {canStaffAct
-                      ? 'Generate 5 Basic questions (topics & sub-topics) + 5 Advanced questions (higher level for Classes 8, 9 & 10) in one click.'
+                      ? 'Generate 5 Basic questions (Std 4–6 · topics & sub-topics) + 5 Advanced questions (Std 7–10) in one click.'
                       : 'Your teacher will publish the quiz for this lesson soon.'}
                   </p>
                 </div>
@@ -1806,64 +1843,83 @@ export function LessonViewer({
               <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                   <div className="space-y-2">
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQuizLevelTab('basic');
-                          setQuizSubmitted(false);
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
-                          effectiveLevel === 'basic'
-                            ? 'bg-[#0284C7] text-white shadow-xs'
-                            : 'text-slate-600 hover:text-[#0B1B4A]'
-                        }`}
-                      >
-                        Basic Level ({quizGroups.basic.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQuizLevelTab('advanced');
-                          setQuizSubmitted(false);
-                        }}
-                        className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
-                          effectiveLevel === 'advanced'
-                            ? 'bg-[#F15A29] text-white shadow-xs'
-                            : 'text-slate-600 hover:text-[#0B1B4A]'
-                        }`}
-                      >
-                        Advanced Level · 8/9/10 ({quizGroups.advanced.length})
-                      </button>
-                      {quizGroups.hasTwoLevels && (
+                    {!isRestrictedStudent ? (
+                      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
                         <button
                           type="button"
                           onClick={() => {
-                            setQuizLevelTab('all');
+                            setQuizLevelTab('basic');
                             setQuizSubmitted(false);
                           }}
                           className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
-                            effectiveLevel === 'all'
-                              ? 'bg-[#0B1B4A] text-white shadow-xs'
+                            effectiveLevel === 'basic'
+                              ? 'bg-[#0284C7] text-white shadow-xs'
                               : 'text-slate-600 hover:text-[#0B1B4A]'
                           }`}
                         >
-                          Both ({quizGroups.all.length})
+                          Basic · Std 4–6 ({quizGroups.basic.length})
                         </button>
-                      )}
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuizLevelTab('advanced');
+                            setQuizSubmitted(false);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                            effectiveLevel === 'advanced'
+                              ? 'bg-[#F15A29] text-white shadow-xs'
+                              : 'text-slate-600 hover:text-[#0B1B4A]'
+                          }`}
+                        >
+                          Advanced · Std 7–10 ({quizGroups.advanced.length})
+                        </button>
+                        {quizGroups.hasTwoLevels && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuizLevelTab('all');
+                              setQuizSubmitted(false);
+                            }}
+                            className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                              effectiveLevel === 'all'
+                                ? 'bg-[#0B1B4A] text-white shadow-xs'
+                                : 'text-slate-600 hover:text-[#0B1B4A]'
+                            }`}
+                          >
+                            Both ({quizGroups.all.length})
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2.5 py-1 text-xs font-bold rounded-lg border ${
+                            effectiveLevel === 'advanced'
+                              ? 'bg-orange-50 text-[#F15A29] border-orange-200'
+                              : 'bg-sky-50 text-[#0284C7] border-sky-200'
+                          }`}
+                        >
+                          {stdBadgeText} · {activeQuestions.length} Question{activeQuestions.length === 1 ? '' : 's'}
+                        </span>
+                        {usingBasicFallbackForSenior && (
+                          <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5">
+                            Topic Foundation Quiz (Senior set not published yet)
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <p className="text-xs text-slate-600">
                       {effectiveLevel === 'basic'
                         ? 'Covers core topics, sub-topics, definitions, and classroom examples from today’s lesson.'
                         : effectiveLevel === 'advanced'
-                          ? 'Higher-order reasoning, real-world scenarios, and analysis designed for Classes 8, 9 & 10 students.'
-                          : 'Includes both Basic Level (topics & sub-topics) and Advanced Level (Classes 8, 9 & 10).'}
+                          ? 'Higher-order reasoning, real-world scenarios, and analysis designed for Std 7–10 students.'
+                          : 'Includes both Basic Level (Std 4–6) and Advanced Level (Std 7–10).'}
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={() => void runDownload('quiz-q-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, false, effectiveLevel))}
+                      onClick={() => void runDownload('quiz-q-pdf', () => downloadQuizPdf(lesson, studentStdLabel || classNameLabel, subjectNameLabel, false, effectiveLevel))}
                       disabled={Boolean(downloading)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
                     >
@@ -1872,7 +1928,7 @@ export function LessonViewer({
                     </button>
                     {canStaffAct && (
                       <button
-                        onClick={() => void runDownload('quiz-qa-pdf', () => downloadQuizPdf(lesson, classNameLabel, subjectNameLabel, true, effectiveLevel))}
+                        onClick={() => void runDownload('quiz-qa-pdf', () => downloadQuizPdf(lesson, studentStdLabel || classNameLabel, subjectNameLabel, true, effectiveLevel))}
                         disabled={Boolean(downloading)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
                       >
@@ -1894,7 +1950,7 @@ export function LessonViewer({
                 {quizGroups.advanced.length === 0 && canStaffAct && (
                   <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      This lesson currently has only Basic questions. Click <strong>Generate 2-Level Quiz</strong> to add Advanced questions for Classes 8, 9 &amp; 10.
+                      This lesson currently has only Basic questions. Click <strong>Generate 2-Level Quiz</strong> to add Advanced questions for Std 7–10 students.
                     </span>
                     <button
                       type="button"
@@ -1935,7 +1991,7 @@ export function LessonViewer({
                                   : 'bg-sky-100 text-[#0284C7]'
                               }`}
                             >
-                              {isAdv ? 'Advanced · Class 8–10' : 'Basic · Topic & Sub-Topic'}
+                              {isAdv ? 'Advanced · Std 7–10' : 'Basic · Std 4–6'}
                             </span>
                           </div>
                           <div className="text-sm font-semibold text-[#0B1B4A]">
@@ -3181,7 +3237,10 @@ export function LessonViewer({
                   <button
                     onClick={() =>
                       void markProgress(
-                        { assignmentSubmitted: true, assignmentResponses: responses },
+                        {
+                          assignmentSubmitted: true,
+                          assignmentResponses: { ...responses, _std: activeBand },
+                        },
                         'Assignment saved and submitted!'
                       )
                     }
