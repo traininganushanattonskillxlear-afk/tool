@@ -47,9 +47,11 @@ import {
 } from '../lib/apiClient.ts';
 import {
   buildTwoLevelAssignmentPayload,
+  countOverlappingPrompts,
   getAssignmentBandForClass,
   getAssignmentBandLabel,
   getAssignmentBandShortLabel,
+  hasDistinctTwoLevelQuestions,
   hasTwoLevelAssignment,
   resolveAssignmentForBand,
 } from '../lib/assignmentLevels.ts';
@@ -2782,6 +2784,9 @@ export function LessonViewer({
             const activeAssignment = resolved.assignment;
             const activeAnswerKey = resolved.answerKey;
             const isTwoLevel = hasTwoLevelAssignment(assignment);
+            const isDistinct = hasDistinctTwoLevelQuestions(assignment);
+            const overlapCount = countOverlappingPrompts(assignment);
+            const missingDistinctSeniorView = canStaffAct && activeBand === 'senior' && (!isTwoLevel || !isDistinct);
             const bandLabel = getAssignmentBandLabel(activeBand);
             const bandShort = getAssignmentBandShortLabel(activeBand);
             const answerMap = new Map<string, { answer: string; explanation?: string; section: string }>();
@@ -2916,9 +2921,19 @@ export function LessonViewer({
                       >
                         Std 7–10 (Senior)
                       </button>
+                      {isTwoLevel && isDistinct && (
+                        <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5">
+                          ✓ Different Questions
+                        </span>
+                      )}
+                      {isTwoLevel && !isDistinct && (
+                        <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-0.5">
+                          {overlapCount} similar question{overlapCount === 1 ? '' : 's'} — click &ldquo;Regenerate Both&rdquo;
+                        </span>
+                      )}
                       {!isTwoLevel && (
                         <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-0.5">
-                          Single legacy set — click &ldquo;Generate 2 Levels&rdquo; to split Std 4–6 &amp; Std 7–10
+                          Single legacy set — click &ldquo;Generate 2 Levels&rdquo; for different Std 4–6 &amp; Std 7–10 questions
                         </span>
                       )}
                     </div>
@@ -2968,8 +2983,35 @@ export function LessonViewer({
                   </div>
                 )}
 
+                {/* Prevent showing identical legacy Std 4–6 questions under the Std 7–10 tab */}
+                {missingDistinctSeniorView && (
+                  <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-6 text-center space-y-3">
+                    <Sparkles className="w-6 h-6 text-indigo-600 mx-auto" />
+                    <div className="space-y-1">
+                      <h3 className="font-display font-bold text-[#0B1B4A] text-base">
+                        {!isTwoLevel
+                          ? 'Std 7–10 needs its own different question set'
+                          : `${overlapCount} Std 7–10 question${overlapCount === 1 ? ' is' : 's are'} similar to Std 4–6`}
+                      </h3>
+                      <p className="text-xs text-slate-600 max-w-lg mx-auto">
+                        Generate fresh, completely different questions for <strong>Std 4–6 (Junior)</strong> and{' '}
+                        <strong>Std 7–10 (Senior)</strong> with separate Questions-Only and Questions + Answers PDFs.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateTwoLevelAssignment()}
+                      disabled={preparing}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 bg-indigo-700 text-white text-xs font-semibold rounded-lg hover:bg-indigo-800 cursor-pointer disabled:opacity-60"
+                    >
+                      {preparing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      {preparing ? 'Generating Different Sets...' : 'Generate Different Std 4–6 & Std 7–10 Questions'}
+                    </button>
+                  </div>
+                )}
+
                 {/* Separated Mode 1: Questions Only (always used for students) */}
-                {!showQaInline && (
+                {!missingDistinctSeniorView && !showQaInline && (
                   <div className="space-y-8">
                     {(
                       [
@@ -3040,7 +3082,7 @@ export function LessonViewer({
                 )}
 
                 {/* Separated Mode 2: Questions + Answers (Strictly Staff-Only) */}
-                {canStaffAct && showQaInline && activeAnswerKey && (
+                {!missingDistinctSeniorView && canStaffAct && showQaInline && activeAnswerKey && (
                   <div className="space-y-6">
                     <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
                       <div className="text-xs font-semibold text-amber-900">

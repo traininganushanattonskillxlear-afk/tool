@@ -958,22 +958,69 @@ export async function generateAssignmentWithAI(params: {
   const isSeniorPrimary = /(?:7|8|9|10)/.test(params.className);
   const classGuide = getClassGuide(params.className);
 
+  const extractTierPrompts = (tier: Record<string, unknown>): string[] => {
+    const list: string[] = [];
+    for (const key of ['remember', 'understand', 'apply', 'think']) {
+      const arr = Array.isArray(tier[key]) ? (tier[key] as Array<{ prompt?: string }>) : [];
+      for (const item of arr) {
+        if (item?.prompt) list.push(String(item.prompt).trim());
+      }
+    }
+    return list;
+  };
+
+  const stopWords = new Set([
+    'the', 'and', 'for', 'that', 'with', 'this', 'from', 'your', 'what', 'when',
+    'where', 'which', 'how', 'why', 'who', 'are', 'was', 'were', 'can', 'will',
+    'into', 'about', 'have', 'has', 'had', 'not', 'but', 'you', 'one', 'two',
+    'give', 'name', 'list', 'write', 'explain', 'describe', 'example', 'examples',
+    'today', 'lesson', 'class', 'topic', 'using', 'used', 'does', 'did',
+  ]);
+  const toWordSet = (s: string) =>
+    new Set(
+      s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 3 && !stopWords.has(w))
+    );
+
+  const hasOverlap = (junior: Record<string, unknown>, senior: Record<string, unknown>): string[] => {
+    const jPrompts = extractTierPrompts(junior).map((p) => ({ raw: p.toLowerCase(), words: toWordSet(p) }));
+    const sPrompts = extractTierPrompts(senior);
+    const overlapping: string[] = [];
+    for (const sp of sPrompts) {
+      const raw = sp.toLowerCase();
+      const sWords = toWordSet(sp);
+      const isTooSimilar = jPrompts.some((j) => {
+        if (j.raw === raw) return true;
+        if (j.words.size === 0 || sWords.size === 0) return false;
+        let shared = 0;
+        for (const w of sWords) if (j.words.has(w)) shared += 1;
+        const union = j.words.size + sWords.size - shared;
+        return union > 0 && shared / union >= 0.5;
+      });
+      if (isTooSimilar) overlapping.push(sp);
+    }
+    return overlapping;
+  };
+
   const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
-    system_instruction: `You design TWO-LEVEL daily 2-hour class assignments strictly anchored to today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
+    system_instruction: `You design TWO COMPLETELY DIFFERENT daily 2-hour class assignments strictly anchored to today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
 BASE CLASS GUIDE: ${classGuide}
 
-You MUST generate BOTH levels with distinct, age-appropriate questions AND separate matching answer keys:
-1. "junior" — Level 1 for **Std 4–6 (ages 9–12)**:
-   - Use simple, friendly, everyday words, fun relatable examples, and helpful short hints.
-   - Difficulty label like "Std 4–6 · Junior (Easy–Fun)".
-   - Produce: remember (EXACTLY 2: R1, R2), understand (EXACTLY 2: U1, U2), apply (EXACTLY 2: A1, A2), think (EXACTLY 1: T1), creativeActivity (simple drawing/home/classroom fun activity), answers (matching R1, R2, U1, U2, A1, A2, T1, C1), and gradingNotes.
-2. "senior" — Level 2 for **Std 7–10 (ages 12–16)**:
-   - Use deeper analytical reasoning, real-world scenario problem solving, cause/effect, limitations, or design thinking tied to the exact same topic & sub-topics.
-   - Difficulty label like "Std 7–10 · Senior (Applied–Analytical)".
-   - Produce: remember (EXACTLY 2: R1, R2), understand (EXACTLY 2: U1, U2), apply (EXACTLY 2: A1, A2), think (EXACTLY 1: T1), creativeActivity (mini research/prototype/real-world challenge), answers (matching R1, R2, U1, U2, A1, A2, T1, C1), and gradingNotes.
+CRITICAL ZERO-OVERLAP RULE:
+- Every single question in "junior" (Std 4–6) and "senior" (Std 7–10) MUST be COMPLETELY DIFFERENT in wording, concept angle, context, and scenario!
+- NEVER copy, repeat, or lightly reword a Std 4–6 question for Std 7–10.
+- Even the creativeActivity title and task MUST be completely different for both levels.
+- Do NOT put any answers inside question prompts or hints — keep Questions and Answers strictly separated.
 
-Do NOT put any answers inside the question prompts or hints — keep Questions and Answers strictly separated.`,
+1. "junior" — Level 1 for **Std 4–6 (ages 9–12)**:
+   - Friendly everyday vocabulary, concrete school/home/toy/cartoon examples, simple curiosity prompts, short helpful hints.
+   - Difficulty label: "Std 4–6 · Junior (Easy & Fun)".
+   - Produce: remember (EXACTLY 2: R1, R2 — basic definitions/spotting examples), understand (EXACTLY 2: U1, U2 — simple why/how in daily life), apply (EXACTLY 2: A1, A2 — kid-friendly sorting/matching/drawing tasks), think (EXACTLY 1: T1 — imaginative "what if" question), creativeActivity (fun hands-on craft/drawing/story activity), answers (R1..T1 + C1), and gradingNotes.
+
+2. "senior" — Level 2 for **Std 7–10 (ages 12–16)**:
+   - Completely DIFFERENT questions using analytical reasoning, technical cause-and-effect, trade-offs, limitations/bias/errors, data/system design, and real-world industry or community case studies tied to the same topic & sub-topics.
+   - Difficulty label: "Std 7–10 · Senior (Analytical & Applied)".
+   - Produce: remember (EXACTLY 2: R1, R2 — key principles/components/terminology NOT asked in junior), understand (EXACTLY 2: U1, U2 — compare approaches, mechanisms, or failure cases NOT asked in junior), apply (EXACTLY 2: A1, A2 — real-world scenario problem solving/design tasks NOT asked in junior), think (EXACTLY 1: T1 — critical evaluation, ethics, or trade-off question NOT asked in junior), creativeActivity (mini case study, blueprint, flow diagram, or prototype challenge), answers (R1..T1 + C1), and gradingNotes.`,
     input: JSON.stringify({
       className: params.className,
       subjectName: params.subjectName,
@@ -1000,11 +1047,40 @@ Do NOT put any answers inside the question prompts or hints — keep Questions a
     senior: Record<string, unknown>;
   }>(interaction.output_text);
 
-  const primary = isSeniorPrimary ? parsed.senior : parsed.junior;
+  let finalSenior = parsed.senior;
+  const overlapping = hasOverlap(parsed.junior, finalSenior);
+  if (overlapping.length > 0) {
+    // Automatically regenerate Senior (Std 7–10) tier with explicit forbidden list so all 7 questions + activity are 100% distinct
+    const juniorPrompts = extractTierPrompts(parsed.junior);
+    const retry = await getGeminiClient().interactions.create({
+      model: MODEL_NAME,
+      system_instruction: `You are writing the **Std 7–10 (Senior)** assignment for a 2-hour class lesson.
+STRICT RULE: Every single question (R1, R2, U1, U2, A1, A2, T1) and the creativeActivity MUST be 100% DIFFERENT from the Std 4–6 (Junior) questions listed in "forbiddenJuniorQuestions".
+Do NOT repeat, paraphrase, or ask about the same scenario or wording. Use deeper analytical reasoning, technical concepts, failure cases, comparisons, real-world case studies, and system/design thinking appropriate for Classes 7–10.
+Keep Questions and Answers strictly separated.`,
+      input: JSON.stringify({
+        className: 'Class 7-10 (Senior)',
+        subjectName: params.subjectName,
+        lesson: params.lesson,
+        forbiddenJuniorQuestions: juniorPrompts,
+        forbiddenJuniorActivityTitle: (parsed.junior.creativeActivity as { title?: string } | undefined)?.title || '',
+      }),
+      generation_config: { thinking_level: 'low' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: tierSchema,
+      },
+    });
+    finalSenior = parseJsonResponse<Record<string, unknown>>(retry.output_text);
+  }
+
+  const primary = isSeniorPrimary ? finalSenior : parsed.junior;
   return {
     ...primary,
     junior: parsed.junior,
-    senior: parsed.senior,
+    senior: finalSenior,
   };
 }
 

@@ -73,6 +73,70 @@ export function hasTwoLevelAssignment(assignment?: Assignment | null): boolean {
   return tierHasQuestions(assignment.junior) && tierHasQuestions(assignment.senior);
 }
 
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'that', 'with', 'this', 'from', 'your', 'what', 'when',
+  'where', 'which', 'how', 'why', 'who', 'are', 'was', 'were', 'can', 'will',
+  'into', 'about', 'have', 'has', 'had', 'not', 'but', 'you', 'one', 'two',
+  'give', 'name', 'list', 'write', 'explain', 'describe', 'example', 'examples',
+  'today', 'lesson', 'class', 'topic', 'using', 'used', 'does', 'did',
+]);
+
+function significantWords(text: string): Set<string> {
+  return new Set(
+    String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !STOP_WORDS.has(w))
+  );
+}
+
+function collectTierPrompts(tier?: AssignmentTier | null): string[] {
+  if (!tier) return [];
+  return [
+    ...(tier.remember || []).map((q) => q.prompt),
+    ...(tier.understand || []).map((q) => q.prompt),
+    ...(tier.apply || []).map((q) => q.prompt),
+    ...(tier.think || []).map((q) => q.prompt),
+  ].filter(Boolean);
+}
+
+/**
+ * Counts how many Senior (Std 7–10) questions match or closely overlap (>= 60% shared key words)
+ * with any Junior (Std 4–6) question.
+ */
+export function countOverlappingPrompts(assignment?: Assignment | null): number {
+  if (!assignment || !hasTwoLevelAssignment(assignment)) return 0;
+  const juniorSets = collectTierPrompts(assignment.junior).map((p) => ({
+    raw: p.trim().toLowerCase(),
+    words: significantWords(p),
+  }));
+  const seniorPrompts = collectTierPrompts(assignment.senior);
+
+  let overlaps = 0;
+  for (const sp of seniorPrompts) {
+    const raw = sp.trim().toLowerCase();
+    const sWords = significantWords(sp);
+    const matches = juniorSets.some((j) => {
+      if (j.raw === raw) return true;
+      if (j.words.size === 0 || sWords.size === 0) return false;
+      let shared = 0;
+      for (const w of sWords) {
+        if (j.words.has(w)) shared += 1;
+      }
+      const union = j.words.size + sWords.size - shared;
+      return union > 0 && shared / union >= 0.6;
+    });
+    if (matches) overlaps += 1;
+  }
+  return overlaps;
+}
+
+export function hasDistinctTwoLevelQuestions(assignment?: Assignment | null): boolean {
+  if (!hasTwoLevelAssignment(assignment)) return false;
+  return countOverlappingPrompts(assignment) === 0;
+}
+
 /**
  * Resolves a single band's Assignment + AnswerKey view from a two-level or legacy document.
  * Always keeps Questions and Answers strictly separable.
