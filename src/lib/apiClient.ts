@@ -204,16 +204,20 @@ export async function apiGenerateAssignment(params: {
   subjectName: string;
   lesson: Partial<Lesson>;
 }) {
+  type TierResponse = {
+    difficulty: string;
+    remember: Assignment['remember'];
+    understand: Assignment['understand'];
+    apply: Assignment['apply'];
+    think: Assignment['think'];
+    creativeActivity: Assignment['creativeActivity'];
+    answers: AnswerKey['answers'];
+    gradingNotes: string;
+  };
   return postJson<{
-    result: {
-      difficulty: string;
-      remember: Assignment['remember'];
-      understand: Assignment['understand'];
-      apply: Assignment['apply'];
-      think: Assignment['think'];
-      creativeActivity: Assignment['creativeActivity'];
-      answers: AnswerKey['answers'];
-      gradingNotes: string;
+    result: TierResponse & {
+      junior?: TierResponse;
+      senior?: TierResponse;
     };
   }>('/api/ai/generate-assignment', params);
 }
@@ -255,7 +259,9 @@ export async function downloadAssignmentPdf(
   className: string,
   subjectName: string,
   answerKey?: AnswerKey | null,
-  includeQuestionsWithAnswers = false
+  includeQuestionsWithAnswers = false,
+  bandLabel?: string,
+  bandSlug?: string
 ) {
   return clientDownloadAssignmentPdf(
     lesson,
@@ -263,7 +269,9 @@ export async function downloadAssignmentPdf(
     className,
     subjectName,
     answerKey ?? null,
-    includeQuestionsWithAnswers
+    includeQuestionsWithAnswers,
+    bandLabel,
+    bandSlug
   );
 }
 

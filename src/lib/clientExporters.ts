@@ -1,6 +1,11 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import PptxGenJS from 'pptxgenjs';
+import {
+  getAssignmentBandLabel,
+  hasTwoLevelAssignment,
+  resolveAssignmentForBand,
+} from './assignmentLevels.ts';
 import type {
   AnswerKey,
   Assignment,
@@ -426,17 +431,19 @@ export async function buildAssignmentPdfBytes(
   className: string,
   subjectName: string,
   answerKey?: AnswerKey | null,
-  includeQuestionsWithAnswers = false
+  includeQuestionsWithAnswers = false,
+  bandLabel?: string
 ): Promise<Uint8Array> {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const logoDataUri = await getCompanyLogoDataUri();
   const yRef = { y: 43 };
 
+  const levelPrefix = bandLabel ? `${bandLabel.toUpperCase()}  |  ` : '';
   const headerTag = answerKey
     ? includeQuestionsWithAnswers
-      ? 'ASSIGNMENT: QUESTIONS + ANSWERS'
-      : 'TEACHER ANSWER KEY'
-    : 'ASSIGNMENT: QUESTIONS ONLY';
+      ? `${levelPrefix}ASSIGNMENT: QUESTIONS + ANSWERS`
+      : `${levelPrefix}TEACHER ANSWER KEY`
+    : `${levelPrefix}ASSIGNMENT: QUESTIONS ONLY`;
 
   addPdfBanner(
     doc,
@@ -450,7 +457,7 @@ export async function buildAssignmentPdfBytes(
   doc.setFontSize(10);
   addWrappedText(
     doc,
-    `${className} · ${subjectName} · Difficulty: ${assignment.difficulty || 'Standard'}`,
+    `${className}${bandLabel ? ` · Level: ${bandLabel}` : ''} · ${subjectName} · Difficulty: ${assignment.difficulty || 'Standard'}`,
     16,
     yRef,
     178
@@ -1304,7 +1311,9 @@ export async function clientDownloadAssignmentPdf(
   className: string,
   subjectName: string,
   answerKey?: AnswerKey | null,
-  includeQuestionsWithAnswers = false
+  includeQuestionsWithAnswers = false,
+  bandLabel?: string,
+  bandSlug?: string
 ): Promise<void> {
   const bytes = await buildAssignmentPdfBytes(
     lesson,
@@ -1312,16 +1321,18 @@ export async function clientDownloadAssignmentPdf(
     className,
     subjectName,
     answerKey,
-    Boolean(includeQuestionsWithAnswers && answerKey)
+    Boolean(includeQuestionsWithAnswers && answerKey),
+    bandLabel
   );
-  const suffix = answerKey
+  const typeSuffix = answerKey
     ? includeQuestionsWithAnswers
       ? 'Assignment_Questions_and_Answers.pdf'
       : 'Answer_Key.pdf'
     : 'Assignment_Questions.pdf';
+  const slugPart = bandSlug ? `${bandSlug}_` : '';
   triggerBlobDownload(
     new Blob([bytes as BlobPart], { type: 'application/pdf' }),
-    `Day_${lesson.dayNumber}_${lesson.title}_${suffix}`
+    `Day_${lesson.dayNumber}_${lesson.title}_${slugPart}${typeSuffix}`
   );
 }
 
@@ -1388,22 +1399,55 @@ export async function clientDownloadLessonZip(params: {
   }
 
   if (params.assignment) {
-    zip.file(
-      `${slug}_Assignment_Questions.pdf`,
-      await buildAssignmentPdfBytes(params.lesson, params.assignment, params.className, params.subjectName, null, false)
-    );
-    if (params.answerKey?.answers?.length) {
+    if (hasTwoLevelAssignment(params.assignment)) {
+      for (const band of ['junior', 'senior'] as const) {
+        const resolved = resolveAssignmentForBand(params.assignment, params.answerKey, band);
+        const label = getAssignmentBandLabel(band);
+        zip.file(
+          `${slug}_${resolved.bandSlug}_Assignment_Questions.pdf`,
+          await buildAssignmentPdfBytes(
+            params.lesson,
+            resolved.assignment,
+            params.className,
+            params.subjectName,
+            null,
+            false,
+            label
+          )
+        );
+        if (resolved.answerKey?.answers?.length) {
+          zip.file(
+            `${slug}_${resolved.bandSlug}_Assignment_Questions_and_Answers.pdf`,
+            await buildAssignmentPdfBytes(
+              params.lesson,
+              resolved.assignment,
+              params.className,
+              params.subjectName,
+              resolved.answerKey,
+              true,
+              label
+            )
+          );
+        }
+      }
+    } else {
       zip.file(
-        `${slug}_Assignment_Questions_and_Answers.pdf`,
-        await buildAssignmentPdfBytes(
-          params.lesson,
-          params.assignment,
-          params.className,
-          params.subjectName,
-          params.answerKey,
-          true
-        )
+        `${slug}_Assignment_Questions.pdf`,
+        await buildAssignmentPdfBytes(params.lesson, params.assignment, params.className, params.subjectName, null, false)
       );
+      if (params.answerKey?.answers?.length) {
+        zip.file(
+          `${slug}_Assignment_Questions_and_Answers.pdf`,
+          await buildAssignmentPdfBytes(
+            params.lesson,
+            params.assignment,
+            params.className,
+            params.subjectName,
+            params.answerKey,
+            true
+          )
+        );
+      }
     }
   }
 

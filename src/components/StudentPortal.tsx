@@ -30,6 +30,12 @@ import {
   downloadQuizPdf,
   downloadTheoryPdf,
 } from '../lib/apiClient.ts';
+import {
+  getAssignmentBandForClass,
+  getAssignmentBandLabel,
+  getAssignmentBandShortLabel,
+  resolveAssignmentForBand,
+} from '../lib/assignmentLevels.ts';
 import { buildWhatsAppHref } from '../lib/adminUserProvisioning.ts';
 import {
   buildWeeklyWeekendSummary,
@@ -318,6 +324,9 @@ export function StudentPortal({
   const studentClassLabel =
     classes.find((c) => c.id === (studentDirEntry?.classId || profile.classId || effectiveClassId))
       ?.className || classes.find((c) => c.id === effectiveClassId)?.className || 'Class 4';
+  const studentBand = getAssignmentBandForClass(studentClassLabel);
+  const studentBandLabel = getAssignmentBandLabel(studentBand);
+  const studentBandShort = getAssignmentBandShortLabel(studentBand);
 
   const getAttendanceBadgeClass = (status?: AttendanceStatus | null) => {
     if (status === 'present') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
@@ -518,23 +527,35 @@ export function StudentPortal({
 
   const handleDownloadAssignment = async (lesson: Lesson, withAnswers: boolean) => {
     setDownloadError(null);
-    setDownloadingId(`${withAnswers ? 'assignqa' : 'assignq'}_${lesson.id}`);
+    const allowAnswers = Boolean(withAnswers && showStaffActions);
+    setDownloadingId(`${allowAnswers ? 'assignqa' : 'assignq'}_${lesson.id}`);
     try {
       const cls = classes.find((c) => c.id === lesson.classId)?.className || 'Class 4';
       const sub = subjects.find((s) => s.id === lesson.subjectId)?.subjectName || 'AI';
-      const [assignment, answerKey] = await Promise.all([
+      const [rawAssignment, rawAnswerKey] = await Promise.all([
         fetchAssignment(lesson.id),
-        withAnswers && showStaffActions ? fetchAnswerKey(lesson.id).catch(() => null) : Promise.resolve(null),
+        allowAnswers ? fetchAnswerKey(lesson.id).catch(() => null) : Promise.resolve(null),
       ]);
-      if (!assignment) {
+      if (!rawAssignment) {
         setDownloadError(`Assignment is not prepared for Day ${lesson.dayNumber} yet.`);
         return;
       }
-      if (withAnswers && !answerKey) {
+      const targetBand = studentOnly ? studentBand : getAssignmentBandForClass(cls);
+      const resolved = resolveAssignmentForBand(rawAssignment, allowAnswers ? rawAnswerKey : null, targetBand);
+      if (allowAnswers && !resolved.answerKey) {
         setDownloadError(`Answer key is not available for Day ${lesson.dayNumber} yet.`);
         return;
       }
-      await downloadAssignmentPdf(lesson, assignment, cls, sub, withAnswers ? answerKey : null, withAnswers);
+      await downloadAssignmentPdf(
+        lesson,
+        resolved.assignment,
+        cls,
+        sub,
+        allowAnswers ? resolved.answerKey : null,
+        allowAnswers,
+        resolved.bandLabel,
+        resolved.bandSlug
+      );
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : 'Could not download Assignment PDF.');
     } finally {
@@ -591,6 +612,7 @@ export function StudentPortal({
         studentId={profile.uid}
         isStaff={isStaff}
         studentOnly={studentOnly}
+        studentStdLabel={studentClassLabel}
         initialTab={sanitizeTab(activeLessonTab)}
         onTabChange={(next) => setActiveLessonTab(sanitizeTab(next))}
         onBack={() => setActiveLessonId(null)}
@@ -1734,9 +1756,20 @@ export function StudentPortal({
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Day-Wise Assignments</h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-xl font-bold text-[#0B1B4A]">Day-Wise Assignments</h1>
+                <span
+                  className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${
+                    studentBand === 'junior'
+                      ? 'bg-sky-50 text-[#0284C7] border-sky-200'
+                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                  }`}
+                >
+                  {studentBandLabel}
+                </span>
+              </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Arranged in the exact same Day 1 → Day N order as the Admin Panel (Saturday &amp; Sunday classes).
+                Showing {studentBandShort} Questions-Only assignments tailored for {studentClassLabel} (Day 1 → Day N order).
               </p>
             </div>
             <span className="text-xs font-semibold text-emerald-700">
@@ -1766,10 +1799,13 @@ export function StudentPortal({
                         >
                           {weekendDay}
                         </span>
+                        <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 text-slate-700">
+                          {studentBandShort}
+                        </span>
                         {l.scheduledDate && <span>· {l.scheduledDate}</span>}
                         {l.chapterName && <span>· {l.chapterName}</span>}
                       </div>
-                      <div className="font-semibold text-[#0B1B4A]">{l.title} — Practice Assignment</div>
+                      <div className="font-semibold text-[#0B1B4A]">{l.title} — {studentBandShort} Assignment</div>
                       <div className="text-[11px] text-slate-500">
                         Hour 1: {plan.hour1.title} · Hour 2: {plan.hour2.title}
                       </div>
@@ -1808,6 +1844,19 @@ export function StudentPortal({
                       <span className={`text-xs font-medium ${p?.assignmentSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
                         {p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
                       </span>
+                      <button
+                        onClick={() => void handleDownloadAssignment(l, false)}
+                        disabled={downloadingId === `assignq_${l.id}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                        title={`Download ${studentBandShort} Questions Only PDF`}
+                      >
+                        {downloadingId === `assignq_${l.id}` ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        PDF
+                      </button>
                       <button
                         onClick={() => openLesson(l.id, 'assignment')}
                         className="px-3.5 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"

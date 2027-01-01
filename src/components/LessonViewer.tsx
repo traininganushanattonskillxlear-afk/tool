@@ -46,6 +46,14 @@ import {
   downloadWeeklyWorksheetPdf,
 } from '../lib/apiClient.ts';
 import {
+  buildTwoLevelAssignmentPayload,
+  getAssignmentBandForClass,
+  getAssignmentBandLabel,
+  getAssignmentBandShortLabel,
+  hasTwoLevelAssignment,
+  resolveAssignmentForBand,
+} from '../lib/assignmentLevels.ts';
+import {
   fetchAnswerKey,
   fetchAssignment,
   fetchLessonVersions,
@@ -85,6 +93,7 @@ import {
 import type {
   AnswerKey,
   Assignment,
+  AssignmentBand,
   Lesson,
   LessonVersion,
   PptContent,
@@ -114,6 +123,8 @@ interface LessonViewerProps {
   isStaff: boolean;
   /** When true (e.g. Student Portal or Staff previewing Student View), only PPT, Quiz, and Assignment are accessible. */
   studentOnly?: boolean;
+  /** Student's actual enrolled Standard/Class label (used to lock assignment level for students). */
+  studentStdLabel?: string;
   initialTab?: LessonViewerTab;
   onTabChange?: (tab: LessonViewerTab) => void;
   onBack: () => void;
@@ -137,6 +148,7 @@ export function LessonViewer({
   studentId,
   isStaff,
   studentOnly = false,
+  studentStdLabel,
   initialTab = 'all',
   onTabChange,
   onBack,
@@ -180,6 +192,11 @@ export function LessonViewer({
   const [quizLevelTab, setQuizLevelTab] = useState<'basic' | 'advanced' | 'all'>(() =>
     isHigherGradeClass(classNameLabel) ? 'advanced' : 'basic'
   );
+  const studentLockedBand: AssignmentBand = getAssignmentBandForClass(studentStdLabel || classNameLabel);
+  const [assignmentBandTab, setAssignmentBandTab] = useState<AssignmentBand>(() =>
+    getAssignmentBandForClass(studentStdLabel || classNameLabel)
+  );
+  const [assignmentViewMode, setAssignmentViewMode] = useState<'questions' | 'qa'>('questions');
   const [teachingStatusOverride, setTeachingStatusOverride] = useState<TeachingProgressStatus | null>(null);
   const [responses, setResponses] = useState<Record<string, string>>(
     progress?.assignmentResponses || {}
@@ -197,7 +214,9 @@ export function LessonViewer({
     setQuizAnswers({});
     setQuizSubmitted(false);
     setTeachingStatusOverride(null);
-  }, [lesson.id]);
+    setAssignmentBandTab(getAssignmentBandForClass(studentStdLabel || classNameLabel));
+    setAssignmentViewMode('questions');
+  }, [lesson.id, studentStdLabel, classNameLabel]);
 
   const effectiveTeachingStatus: TeachingProgressStatus =
     teachingStatusOverride ?? getLessonTeachingStatus(lesson);
@@ -369,22 +388,12 @@ export function LessonViewer({
       const assignRes = assignPacket.result;
       const vidRes = videoPacket.video;
 
-      const nextAssign: Omit<Assignment, 'updatedAt'> = {
+      const { assignment: nextAssign, answerKey: nextKey } = buildTwoLevelAssignmentPayload({
         lessonId: lesson.id,
         classId: lesson.classId,
-        status: 'published',
-        difficulty: assignRes.difficulty,
-        remember: assignRes.remember,
-        understand: assignRes.understand,
-        apply: assignRes.apply,
-        think: assignRes.think,
-        creativeActivity: assignRes.creativeActivity,
-      };
-      const nextKey: Omit<AnswerKey, 'updatedAt'> = {
-        lessonId: lesson.id,
-        answers: assignRes.answers,
-        gradingNotes: assignRes.gradingNotes,
-      };
+        className: classNameLabel,
+        result: assignRes,
+      });
       const nextVideo: Omit<VideoContent, 'updatedAt'> = {
         lessonId: lesson.id,
         classId: lesson.classId,
@@ -414,17 +423,65 @@ export function LessonViewer({
             updatedByName: actorName,
           },
           lesson.id,
-          { label: 'Prepared Theory, Practical, Quiz, Video & Assignment', authorId: studentId, authorName: actorName }
+          { label: 'Prepared Theory, Practical, Quiz, Video & 2-Level Assignment', authorId: studentId, authorName: actorName }
         ),
       ]);
 
       setAssignment(nextAssign);
       setAnswerKey(nextKey);
       setVideo(nextVideo);
-      setNotice('Theory, Practical, Quiz, Video Script & Assignment prepared and saved!');
+      setNotice('Theory, Practical, Quiz, Video Script & 2-Level Assignment (Std 4–6 & Std 7–10) prepared and saved!');
       onProgressUpdated();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not prepare lesson content.');
+      setNotice(null);
+    } finally {
+      setPreparing(false);
+    }
+  };
+
+  const handleGenerateTwoLevelAssignment = async () => {
+    setPreparing(true);
+    setErrorMsg(null);
+    setNotice('Generating two-level assignments (Std 4–6 & Std 7–10) with separated Answer Keys...');
+    try {
+      const { result } = await apiGenerateAssignment({
+        className: classNameLabel,
+        subjectName: subjectNameLabel,
+        lesson: lesson as unknown as Record<string, unknown>,
+      });
+      const { assignment: nextAssign, answerKey: nextKey } = buildTwoLevelAssignmentPayload({
+        lessonId: lesson.id,
+        classId: lesson.classId,
+        className: classNameLabel,
+        result,
+      });
+      await Promise.all([
+        saveAssignment(nextAssign),
+        saveAnswerKey(nextKey),
+        saveLesson(
+          {
+            classId: lesson.classId,
+            subjectId: lesson.subjectId,
+            chapterId: lesson.chapterId,
+            dayNumber: lesson.dayNumber,
+            title: lesson.title,
+            status: 'published',
+            assignmentStatus: 'ready',
+            versionNumber: (lesson.versionNumber || 1) + 1,
+            updatedBy: studentId,
+            updatedByName: actorName,
+          },
+          lesson.id,
+          { label: 'Generated 2-Level Assignment (Std 4–6 & Std 7–10)', authorId: studentId, authorName: actorName }
+        ),
+      ]);
+      setAssignment(nextAssign);
+      setAnswerKey(nextKey);
+      setNotice('Two-level assignments (Std 4–6 Junior & Std 7–10 Senior) saved with separated Answer Keys!');
+      onProgressUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not generate two-level assignments.');
       setNotice(null);
     } finally {
       setPreparing(false);
@@ -2719,130 +2776,382 @@ export function LessonViewer({
                 </button>
               )}
             </div>
-          ) : (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-8">
-              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
-                <div>
-                  <div className="text-xs text-slate-500 mb-1">
-                    Difficulty: {assignment.difficulty} · Day {lesson.dayNumber} Practice
-                  </div>
-                  <h2 className="font-display text-2xl font-bold text-[#0B1B4A]">Daily Assignment</h2>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => void runDownload('assign-pdf', () => downloadAssignmentPdf(lesson, assignment, classNameLabel, subjectNameLabel, null, false))}
-                    disabled={Boolean(downloading)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
-                  >
-                    {downloading === 'assign-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                    Assignment Questions PDF
-                  </button>
-                  {canStaffAct && answerKey && (
-                    <>
-                      <button
-                        onClick={() => setShowAnswerKey((v) => !v)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-50 border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 cursor-pointer"
+          ) : (() => {
+            const activeBand: AssignmentBand = isRestrictedStudent ? studentLockedBand : assignmentBandTab;
+            const resolved = resolveAssignmentForBand(assignment, canStaffAct ? answerKey : null, activeBand);
+            const activeAssignment = resolved.assignment;
+            const activeAnswerKey = resolved.answerKey;
+            const isTwoLevel = hasTwoLevelAssignment(assignment);
+            const bandLabel = getAssignmentBandLabel(activeBand);
+            const bandShort = getAssignmentBandShortLabel(activeBand);
+            const answerMap = new Map<string, { answer: string; explanation?: string; section: string }>();
+            if (activeAnswerKey?.answers?.length) {
+              for (const item of activeAnswerKey.answers) {
+                answerMap.set(String(item.questionId || '').trim().toLowerCase(), item);
+              }
+            }
+            const showQaInline = canStaffAct && (assignmentViewMode === 'qa' || showAnswerKey);
+
+            return (
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+                {/* Header & Level Badge */}
+                <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mb-1.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-bold ${
+                          activeBand === 'junior'
+                            ? 'bg-sky-50 text-[#0284C7] border border-sky-200'
+                            : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                        }`}
                       >
-                        {showAnswerKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                        {showAnswerKey ? 'Hide Answer Key' : 'View Answer Key'}
-                      </button>
+                        {bandLabel}
+                      </span>
+                      <span>· {activeAssignment.difficulty}</span>
+                      <span>· Day {lesson.dayNumber} Practice</span>
+                    </div>
+                    <h2 className="font-display text-2xl font-bold text-[#0B1B4A]">
+                      {isRestrictedStudent ? `${bandShort} Daily Assignment` : 'Daily Assignment (2 Levels)'}
+                    </h2>
+                    {isRestrictedStudent && (
+                      <p className="text-xs text-slate-500 mt-1">
+                        Assigned specifically for your standard ({studentStdLabel || classNameLabel}). Questions only.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Separated PDF Downloads */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() =>
+                        void runDownload(`assign-q-${activeBand}`, () =>
+                          downloadAssignmentPdf(
+                            lesson,
+                            activeAssignment,
+                            classNameLabel,
+                            subjectNameLabel,
+                            null,
+                            false,
+                            bandLabel,
+                            resolved.bandSlug
+                          )
+                        )
+                      }
+                      disabled={Boolean(downloading)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                    >
+                      {downloading === `assign-q-${activeBand}` ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      {bandShort} Questions PDF
+                    </button>
+
+                    {canStaffAct && activeAnswerKey && (
                       <button
-                        onClick={() => void runDownload('key-pdf', () => downloadAssignmentPdf(lesson, assignment, classNameLabel, subjectNameLabel, answerKey, true))}
+                        onClick={() =>
+                          void runDownload(`assign-qa-${activeBand}`, () =>
+                            downloadAssignmentPdf(
+                              lesson,
+                              activeAssignment,
+                              classNameLabel,
+                              subjectNameLabel,
+                              activeAnswerKey,
+                              true,
+                              bandLabel,
+                              resolved.bandSlug
+                            )
+                          )
+                        }
                         disabled={Boolean(downloading)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer disabled:opacity-60"
                       >
-                        {downloading === 'key-pdf' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                        Assignment + Answers PDF
+                        {downloading === `assign-qa-${activeBand}` ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        {bandShort} Questions + Answers PDF
                       </button>
-                    </>
-                  )}
-                </div>
-              </div>
+                    )}
 
-              {(
-                [
-                  ['A. Remember', assignment.remember],
-                  ['B. Understand', assignment.understand],
-                  ['C. Apply', assignment.apply],
-                  ['D. Think', assignment.think],
-                ] as const
-              ).map(([sectionLabel, list]) => (
-                <section key={sectionLabel} className="space-y-4">
-                  <h3 className="font-display text-base font-bold text-[#0B1B4A]">{sectionLabel}</h3>
-                  {list.map((q) => (
-                    <div key={q.id} className="space-y-2">
-                      <label className="block text-sm font-medium text-slate-800">
-                        <span className="font-mono text-xs text-[#0284C7] mr-2">{q.id}.</span>
-                        {q.prompt}
-                      </label>
-                      {q.hint && <p className="text-xs text-slate-500">Hint: {q.hint}</p>}
+                    {canStaffAct && !isTwoLevel && (
+                      <button
+                        onClick={() => void handleGenerateTwoLevelAssignment()}
+                        disabled={preparing}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#F15A29] text-white rounded-lg hover:bg-[#d94c1f] cursor-pointer disabled:opacity-60"
+                      >
+                        {preparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                        {preparing ? 'Generating...' : 'Generate 2 Levels (Std 4–6 & 7–10)'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Staff-Only Level Switcher + Separated Questions / Q&A View Toggle */}
+                {canStaffAct && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-[#F8FAFC] border border-slate-200 rounded-xl p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 mr-1">Standard Level:</span>
+                      <button
+                        type="button"
+                        onClick={() => setAssignmentBandTab('junior')}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                          activeBand === 'junior'
+                            ? 'bg-[#0284C7] text-white shadow-sm'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Std 4–6 (Junior)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAssignmentBandTab('senior')}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                          activeBand === 'senior'
+                            ? 'bg-indigo-700 text-white shadow-sm'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Std 7–10 (Senior)
+                      </button>
+                      {!isTwoLevel && (
+                        <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-0.5">
+                          Single legacy set — click &ldquo;Generate 2 Levels&rdquo; to split Std 4–6 &amp; Std 7–10
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAssignmentViewMode('questions');
+                          setShowAnswerKey(false);
+                        }}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                          !showQaInline
+                            ? 'bg-[#0B1B4A] text-white'
+                            : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        Questions Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAssignmentViewMode('qa');
+                          setShowAnswerKey(true);
+                        }}
+                        disabled={!activeAnswerKey}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                          showQaInline
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100'
+                        }`}
+                      >
+                        {showQaInline ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        Questions + Answers
+                      </button>
+                      {canStaffAct && isTwoLevel && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateTwoLevelAssignment()}
+                          disabled={preparing}
+                          className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-[#0B1B4A] hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer disabled:opacity-50"
+                        >
+                          {preparing ? 'Regenerating...' : 'Regenerate Both'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Separated Mode 1: Questions Only (always used for students) */}
+                {!showQaInline && (
+                  <div className="space-y-8">
+                    {(
+                      [
+                        ['A. Remember', activeAssignment.remember],
+                        ['B. Understand', activeAssignment.understand],
+                        ['C. Apply', activeAssignment.apply],
+                        ['D. Think', activeAssignment.think],
+                      ] as const
+                    ).map(([sectionLabel, list]) => (
+                      <section key={sectionLabel} className="space-y-4">
+                        <h3 className="font-display text-base font-bold text-[#0B1B4A]">{sectionLabel}</h3>
+                        {list.map((q) => (
+                          <div key={`${activeBand}-${q.id}`} className="space-y-2">
+                            <label className="block text-sm font-medium text-slate-800">
+                              <span className="font-mono text-xs text-[#0284C7] mr-2">{q.id}.</span>
+                              {q.prompt}
+                            </label>
+                            {q.hint && <p className="text-xs text-slate-500">Hint: {q.hint}</p>}
+                            <textarea
+                              rows={2}
+                              value={responses[isRestrictedStudent ? q.id : `${activeBand}_${q.id}`] ?? responses[q.id] ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setResponses((prev) => ({
+                                  ...prev,
+                                  [q.id]: val,
+                                  [`${activeBand}_${q.id}`]: val,
+                                }));
+                              }}
+                              placeholder="Write your answer here..."
+                              className="w-full px-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30 focus:border-[#0284C7]"
+                            />
+                          </div>
+                        ))}
+                      </section>
+                    ))}
+
+                    {/* Creative Activity */}
+                    <section className="bg-[#F0F9FF] border border-[#BAE6FD] rounded-xl p-5 space-y-2">
+                      <div className="text-xs font-semibold text-[#0284C7]">
+                        E. Creative Activity ({bandShort})
+                      </div>
+                      <h3 className="font-display text-lg font-bold text-[#0B1B4A]">
+                        {activeAssignment.creativeActivity.title}
+                      </h3>
+                      <p className="text-sm text-slate-700 leading-relaxed">
+                        {activeAssignment.creativeActivity.instructions}
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        <strong>Deliverable:</strong> {activeAssignment.creativeActivity.deliverable}
+                      </p>
                       <textarea
                         rows={2}
-                        value={responses[q.id] || ''}
-                        onChange={(e) => setResponses((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                        placeholder="Write your answer here..."
-                        className="w-full px-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30 focus:border-[#0284C7]"
+                        value={responses[isRestrictedStudent ? 'C1' : `${activeBand}_C1`] ?? responses['C1'] ?? ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setResponses((prev) => ({
+                            ...prev,
+                            C1: val,
+                            [`${activeBand}_C1`]: val,
+                          }));
+                        }}
+                        placeholder="Share what you discovered or built..."
+                        className="w-full mt-2 px-3.5 py-2.5 text-sm bg-white border border-sky-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30"
                       />
-                    </div>
-                  ))}
-                </section>
-              ))}
-
-              {/* Creative Activity */}
-              <section className="bg-[#F0F9FF] border border-[#BAE6FD] rounded-xl p-5 space-y-2">
-                <div className="text-xs font-semibold text-[#0284C7]">E. Creative Activity</div>
-                <h3 className="font-display text-lg font-bold text-[#0B1B4A]">
-                  {assignment.creativeActivity.title}
-                </h3>
-                <p className="text-sm text-slate-700 leading-relaxed">
-                  {assignment.creativeActivity.instructions}
-                </p>
-                <p className="text-xs text-slate-600">
-                  <strong>Deliverable:</strong> {assignment.creativeActivity.deliverable}
-                </p>
-                <textarea
-                  rows={2}
-                  value={responses['C1'] || ''}
-                  onChange={(e) => setResponses((prev) => ({ ...prev, C1: e.target.value }))}
-                  placeholder="Share what you discovered or built..."
-                  className="w-full mt-2 px-3.5 py-2.5 text-sm bg-white border border-sky-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30"
-                />
-              </section>
-
-              {/* Staff-Only Answer Key */}
-              {canStaffAct && showAnswerKey && answerKey && (
-                <section className="bg-amber-50 border border-amber-200 rounded-xl p-5 space-y-4">
-                  <div className="text-xs font-semibold text-amber-900">
-                    Teacher & Admin Answer Key (Hidden from Students)
+                    </section>
                   </div>
-                  <div className="divide-y divide-amber-200/70">
-                    {answerKey.answers.map((a) => (
-                      <div key={a.questionId} className="py-3 text-sm">
-                        <div className="font-semibold text-[#0B1B4A]">
-                          [{a.questionId}] {a.section}
-                        </div>
-                        <p className="text-slate-800 mt-0.5">{a.answer}</p>
-                        {a.explanation && <p className="text-xs text-slate-600 mt-0.5">{a.explanation}</p>}
+                )}
+
+                {/* Separated Mode 2: Questions + Answers (Strictly Staff-Only) */}
+                {canStaffAct && showQaInline && activeAnswerKey && (
+                  <div className="space-y-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
+                      <div className="text-xs font-semibold text-amber-900">
+                        Teacher &amp; Admin Separated View · {bandLabel} — Questions + Answers (Hidden from Students)
                       </div>
-                    ))}
-                  </div>
-                </section>
-              )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runDownload(`key-only-${activeBand}`, () =>
+                            downloadAssignmentPdf(
+                              lesson,
+                              activeAssignment,
+                              classNameLabel,
+                              subjectNameLabel,
+                              activeAnswerKey,
+                              false,
+                              bandLabel,
+                              resolved.bandSlug
+                            )
+                          )
+                        }
+                        disabled={Boolean(downloading)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-60"
+                      >
+                        <Download className="w-3 h-3" />
+                        Answer Key Only PDF
+                      </button>
+                    </div>
 
-              <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
-                <p className="text-xs text-slate-500">
-                  Your written answers save directly to your cloud account so you can edit from any device.
-                </p>
-                <button
-                  onClick={() => void markProgress({ assignmentSubmitted: true, assignmentResponses: responses }, 'Assignment saved and submitted!')}
-                  disabled={saving}
-                  className="px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {saving ? 'Saving...' : progress?.assignmentSubmitted ? 'Update Submission' : 'Submit Assignment'}
-                </button>
+                    {activeAnswerKey.gradingNotes && (
+                      <div className="text-xs text-slate-700 bg-[#F8FAFC] border border-slate-200 rounded-lg px-4 py-2.5">
+                        <strong className="text-[#0B1B4A]">Grading Notes ({bandShort}):</strong> {activeAnswerKey.gradingNotes}
+                      </div>
+                    )}
+
+                    {(
+                      [
+                        ['A. Remember', activeAssignment.remember],
+                        ['B. Understand', activeAssignment.understand],
+                        ['C. Apply', activeAssignment.apply],
+                        ['D. Think', activeAssignment.think],
+                      ] as const
+                    ).map(([sectionLabel, list]) => (
+                      <section key={`qa-${sectionLabel}`} className="space-y-3">
+                        <h3 className="font-display text-base font-bold text-[#0B1B4A]">{sectionLabel}</h3>
+                        {list.map((q) => {
+                          const match = answerMap.get(String(q.id || '').trim().toLowerCase());
+                          return (
+                            <div
+                              key={`qa-${activeBand}-${q.id}`}
+                              className="p-4 rounded-xl bg-amber-50/40 border border-amber-200/80 space-y-1.5"
+                            >
+                              <div className="text-sm font-semibold text-[#0B1B4A]">
+                                <span className="font-mono text-xs text-[#0284C7] mr-2">{q.id}.</span>
+                                {q.prompt}
+                              </div>
+                              {match ? (
+                                <>
+                                  <div className="text-sm text-emerald-800 font-medium pl-5">
+                                    Answer: {match.answer}
+                                  </div>
+                                  {match.explanation && (
+                                    <div className="text-xs text-slate-600 pl-5">
+                                      Note: {match.explanation}
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="text-xs text-slate-500 pl-5 italic">No matched answer key item.</div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </section>
+                    ))}
+
+                    <section className="p-4 rounded-xl bg-amber-50/40 border border-amber-200/80 space-y-1.5">
+                      <div className="text-xs font-semibold text-[#0284C7]">E. Creative Activity ({bandShort})</div>
+                      <div className="font-display font-bold text-[#0B1B4A]">
+                        {activeAssignment.creativeActivity.title}
+                      </div>
+                      <p className="text-sm text-slate-700">{activeAssignment.creativeActivity.instructions}</p>
+                      {answerMap.get('c1') && (
+                        <div className="text-sm text-emerald-800 font-medium pt-1">
+                          Sample / Rubric: {answerMap.get('c1')!.answer}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                )}
+
+                <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                  <p className="text-xs text-slate-500">
+                    Your written answers save directly to your cloud account so you can edit from any device.
+                  </p>
+                  <button
+                    onClick={() =>
+                      void markProgress(
+                        { assignmentSubmitted: true, assignmentResponses: responses },
+                        'Assignment saved and submitted!'
+                      )
+                    }
+                    disabled={saving}
+                    className="px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {saving ? 'Saving...' : progress?.assignmentSubmitted ? 'Update Submission' : 'Submit Assignment'}
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       )}
 
@@ -2889,19 +3198,20 @@ export function LessonViewer({
             </div>
           </div>
 
-          {/* Stored Answer Key (Always Staff-Only) */}
-          {answerKey && answerKey.answers?.length > 0 && (
-            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-6 space-y-4">
+          {/* Stored Answer Keys (Always Staff-Only, separated by Std 4–6 & Std 7–10) */}
+          {answerKey && (answerKey.answers?.length > 0 || answerKey.juniorAnswers?.length || answerKey.seniorAnswers?.length) && (
+            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="text-xs font-semibold text-amber-900">
                     Hidden from Students · Teacher &amp; Admin Only
                   </div>
                   <h3 className="font-display font-bold text-[#0B1B4A] text-base">
-                    Stored Assignment Answer Key ({answerKey.answers.length} items)
+                    Stored Assignment Answer Keys
+                    {assignment && hasTwoLevelAssignment(assignment) ? ' (Std 4–6 & Std 7–10)' : ` (${answerKey.answers.length} items)`}
                   </h3>
                 </div>
-                {assignment && (
+                {assignment && !hasTwoLevelAssignment(assignment) && (
                   <button
                     onClick={() => void runDownload('key-pdf-bottom', () => downloadAssignmentPdf(lesson, assignment, classNameLabel, subjectNameLabel, answerKey, true))}
                     disabled={Boolean(downloading)}
@@ -2912,22 +3222,80 @@ export function LessonViewer({
                   </button>
                 )}
               </div>
-              {answerKey.gradingNotes && (
-                <p className="text-xs text-amber-950 bg-white/70 border border-amber-200/70 rounded-lg px-3 py-2">
-                  <strong>Grading Notes:</strong> {answerKey.gradingNotes}
-                </p>
-              )}
-              <div className="divide-y divide-amber-200/70">
-                {answerKey.answers.map((a) => (
-                  <div key={a.questionId} className="py-2.5 text-sm">
-                    <div className="font-semibold text-[#0B1B4A]">
-                      [{a.questionId}] {a.section}
-                    </div>
-                    <p className="text-slate-800 mt-0.5">{a.answer}</p>
-                    {a.explanation && <p className="text-xs text-slate-600 mt-0.5">{a.explanation}</p>}
+
+              {assignment && hasTwoLevelAssignment(assignment) ? (
+                <div className="grid lg:grid-cols-2 gap-4">
+                  {(['junior', 'senior'] as const).map((band) => {
+                    const resolvedBand = resolveAssignmentForBand(assignment, answerKey, band);
+                    const bLabel = getAssignmentBandLabel(band);
+                    const items = resolvedBand.answerKey?.answers || [];
+                    return (
+                      <div key={band} className="bg-white/80 border border-amber-200 rounded-xl p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-amber-200/70">
+                          <span className="text-sm font-bold text-[#0B1B4A]">{bLabel}</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() =>
+                                void runDownload(`bot-q-${band}`, () =>
+                                  downloadAssignmentPdf(lesson, resolvedBand.assignment, classNameLabel, subjectNameLabel, null, false, bLabel, resolvedBand.bandSlug)
+                                )
+                              }
+                              disabled={Boolean(downloading)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white border border-slate-200 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              Questions
+                            </button>
+                            {resolvedBand.answerKey && (
+                              <button
+                                onClick={() =>
+                                  void runDownload(`bot-qa-${band}`, () =>
+                                    downloadAssignmentPdf(lesson, resolvedBand.assignment, classNameLabel, subjectNameLabel, resolvedBand.answerKey, true, bLabel, resolvedBand.bandSlug)
+                                  )
+                                }
+                                disabled={Boolean(downloading)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-[#0B1B4A] text-white rounded-lg hover:bg-[#132866] cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                Q&amp;A PDF
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="divide-y divide-amber-200/60 max-h-80 overflow-y-auto pr-1">
+                          {items.map((a) => (
+                            <div key={`${band}-${a.questionId}`} className="py-2 text-xs">
+                              <div className="font-semibold text-[#0B1B4A]">
+                                [{a.questionId}] {a.section}
+                              </div>
+                              <p className="text-slate-800 mt-0.5">{a.answer}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <>
+                  {answerKey.gradingNotes && (
+                    <p className="text-xs text-amber-950 bg-white/70 border border-amber-200/70 rounded-lg px-3 py-2">
+                      <strong>Grading Notes:</strong> {answerKey.gradingNotes}
+                    </p>
+                  )}
+                  <div className="divide-y divide-amber-200/70">
+                    {answerKey.answers.map((a) => (
+                      <div key={a.questionId} className="py-2.5 text-sm">
+                        <div className="font-semibold text-[#0B1B4A]">
+                          [{a.questionId}] {a.section}
+                        </div>
+                        <p className="text-slate-800 mt-0.5">{a.answer}</p>
+                        {a.explanation && <p className="text-xs text-slate-600 mt-0.5">{a.explanation}</p>}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </>
+              )}
             </div>
           )}
 

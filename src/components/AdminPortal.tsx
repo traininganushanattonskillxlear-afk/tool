@@ -35,6 +35,7 @@ import {
   apiGenerateWeeklyAssignment,
   downloadWeeklyWorksheetPdf,
 } from '../lib/apiClient.ts';
+import { buildTwoLevelAssignmentPayload } from '../lib/assignmentLevels.ts';
 import {
   classifyLessonTrack,
   seedOrderedAICourseRoadmap,
@@ -757,23 +758,15 @@ export function AdminPortal({
         ]);
         const assignRes = assignPacket.result;
         const vidRes = videoPacket.video;
+        const { assignment: nextAssign, answerKey: nextKey } = buildTwoLevelAssignmentPayload({
+          lessonId: l.id,
+          classId: l.classId,
+          className: clsName,
+          result: assignRes,
+        });
         await Promise.all([
-          saveAssignment({
-            lessonId: l.id,
-            classId: l.classId,
-            status: 'published',
-            difficulty: assignRes.difficulty,
-            remember: assignRes.remember,
-            understand: assignRes.understand,
-            apply: assignRes.apply,
-            think: assignRes.think,
-            creativeActivity: assignRes.creativeActivity,
-          }),
-          saveAnswerKey({
-            lessonId: l.id,
-            answers: assignRes.answers,
-            gradingNotes: assignRes.gradingNotes,
-          }),
+          saveAssignment(nextAssign),
+          saveAnswerKey(nextKey),
           saveVideoContent({
             lessonId: l.id,
             classId: l.classId,

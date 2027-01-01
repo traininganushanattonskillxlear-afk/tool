@@ -883,18 +883,97 @@ export async function generateAssignmentWithAI(params: {
   subjectName: string;
   lesson: Record<string, unknown>;
 }) {
+  const tierSchema = {
+    type: 'object',
+    properties: {
+      difficulty: { type: 'string' },
+      remember: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
+          required: ['id', 'prompt'],
+        },
+      },
+      understand: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
+          required: ['id', 'prompt'],
+        },
+      },
+      apply: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
+          required: ['id', 'prompt'],
+        },
+      },
+      think: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
+          required: ['id', 'prompt'],
+        },
+      },
+      creativeActivity: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          instructions: { type: 'string' },
+          deliverable: { type: 'string' },
+        },
+        required: ['title', 'instructions', 'deliverable'],
+      },
+      answers: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            questionId: { type: 'string' },
+            section: { type: 'string' },
+            answer: { type: 'string' },
+            explanation: { type: 'string' },
+          },
+          required: ['questionId', 'section', 'answer'],
+        },
+      },
+      gradingNotes: { type: 'string' },
+    },
+    required: [
+      'difficulty',
+      'remember',
+      'understand',
+      'apply',
+      'think',
+      'creativeActivity',
+      'answers',
+      'gradingNotes',
+    ],
+  };
+
+  const isSeniorPrimary = /(?:7|8|9|10)/.test(params.className);
   const classGuide = getClassGuide(params.className);
+
   const interaction = await getGeminiClient().interactions.create({
     model: MODEL_NAME,
-    system_instruction: `You design daily 2-hour class assignments strictly based on today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
-LEVEL GUIDE: ${classGuide}
-Produce:
-- remember: EXACTLY 2 recall questions anchored to the main topic & sub-topics (id: "R1", "R2")
-- understand: EXACTLY 2 comprehension questions checking how/why the sub-topics work (id: "U1", "U2")
-- apply: EXACTLY 2 practical application questions directly using Hour 2 activities/real-life scenarios (id: "A1", "A2")
-- think: EXACTLY 1 higher-order open-ended thinking question (id: "T1")
-- creativeActivity: 1 engaging home/classroom activity based on the topic (title, instructions, deliverable)
-- answers: matching answer key items (questionId, section, answer, explanation) for R1, R2, U1, U2, A1, A2, T1, and C1 (rubric/sample idea for the creative activity).`,
+    system_instruction: `You design TWO-LEVEL daily 2-hour class assignments strictly anchored to today's exact TOPIC, SUB-TOPICS, Hour 1 concepts, and Hour 2 practical activity.
+BASE CLASS GUIDE: ${classGuide}
+
+You MUST generate BOTH levels with distinct, age-appropriate questions AND separate matching answer keys:
+1. "junior" — Level 1 for **Std 4–6 (ages 9–12)**:
+   - Use simple, friendly, everyday words, fun relatable examples, and helpful short hints.
+   - Difficulty label like "Std 4–6 · Junior (Easy–Fun)".
+   - Produce: remember (EXACTLY 2: R1, R2), understand (EXACTLY 2: U1, U2), apply (EXACTLY 2: A1, A2), think (EXACTLY 1: T1), creativeActivity (simple drawing/home/classroom fun activity), answers (matching R1, R2, U1, U2, A1, A2, T1, C1), and gradingNotes.
+2. "senior" — Level 2 for **Std 7–10 (ages 12–16)**:
+   - Use deeper analytical reasoning, real-world scenario problem solving, cause/effect, limitations, or design thinking tied to the exact same topic & sub-topics.
+   - Difficulty label like "Std 7–10 · Senior (Applied–Analytical)".
+   - Produce: remember (EXACTLY 2: R1, R2), understand (EXACTLY 2: U1, U2), apply (EXACTLY 2: A1, A2), think (EXACTLY 1: T1), creativeActivity (mini research/prototype/real-world challenge), answers (matching R1, R2, U1, U2, A1, A2, T1, C1), and gradingNotes.
+
+Do NOT put any answers inside the question prompts or hints — keep Questions and Answers strictly separated.`,
     input: JSON.stringify({
       className: params.className,
       subjectName: params.subjectName,
@@ -908,78 +987,25 @@ Produce:
       schema: {
         type: 'object',
         properties: {
-          difficulty: { type: 'string' },
-          remember: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
-              required: ['id', 'prompt'],
-            },
-          },
-          understand: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
-              required: ['id', 'prompt'],
-            },
-          },
-          apply: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
-              required: ['id', 'prompt'],
-            },
-          },
-          think: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: { id: { type: 'string' }, prompt: { type: 'string' }, hint: { type: 'string' } },
-              required: ['id', 'prompt'],
-            },
-          },
-          creativeActivity: {
-            type: 'object',
-            properties: {
-              title: { type: 'string' },
-              instructions: { type: 'string' },
-              deliverable: { type: 'string' },
-            },
-            required: ['title', 'instructions', 'deliverable'],
-          },
-          answers: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                questionId: { type: 'string' },
-                section: { type: 'string' },
-                answer: { type: 'string' },
-                explanation: { type: 'string' },
-              },
-              required: ['questionId', 'section', 'answer'],
-            },
-          },
-          gradingNotes: { type: 'string' },
+          junior: tierSchema,
+          senior: tierSchema,
         },
-        required: [
-          'difficulty',
-          'remember',
-          'understand',
-          'apply',
-          'think',
-          'creativeActivity',
-          'answers',
-          'gradingNotes',
-        ],
+        required: ['junior', 'senior'],
       },
     },
   });
 
-  return parseJsonResponse<Record<string, unknown>>(interaction.output_text);
+  const parsed = parseJsonResponse<{
+    junior: Record<string, unknown>;
+    senior: Record<string, unknown>;
+  }>(interaction.output_text);
+
+  const primary = isSeniorPrimary ? parsed.senior : parsed.junior;
+  return {
+    ...primary,
+    junior: parsed.junior,
+    senior: parsed.senior,
+  };
 }
 
 export async function generateTwoLevelQuizWithAI(params: {

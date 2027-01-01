@@ -293,16 +293,33 @@ export interface CreativeActivity {
   deliverable: string;
 }
 
-export interface Assignment {
-  lessonId: string;
-  classId: string;
-  status: 'ready' | 'published' | 'draft';
+export type AssignmentBand = 'junior' | 'senior';
+
+export interface AssignmentTier {
   difficulty: string;
+  stdRange?: string;
   remember: AssignmentQuestion[];
   understand: AssignmentQuestion[];
   apply: AssignmentQuestion[];
   think: AssignmentQuestion[];
   creativeActivity: CreativeActivity;
+}
+
+export interface Assignment {
+  lessonId: string;
+  classId: string;
+  status: 'ready' | 'published' | 'draft';
+  difficulty: string;
+  level?: AssignmentBand | 'both';
+  remember: AssignmentQuestion[];
+  understand: AssignmentQuestion[];
+  apply: AssignmentQuestion[];
+  think: AssignmentQuestion[];
+  creativeActivity: CreativeActivity;
+  /** Level 1: Std 4–6 (Junior) assignment tier */
+  junior?: AssignmentTier;
+  /** Level 2: Std 7–10 (Senior) assignment tier */
+  senior?: AssignmentTier;
   updatedAt?: unknown;
 }
 
@@ -317,6 +334,12 @@ export interface AnswerKey {
   lessonId: string;
   answers: AnswerKeyItem[];
   gradingNotes?: string;
+  /** Separate answer key for Std 4–6 (Junior) */
+  juniorAnswers?: AnswerKeyItem[];
+  juniorGradingNotes?: string;
+  /** Separate answer key for Std 7–10 (Senior) */
+  seniorAnswers?: AnswerKeyItem[];
+  seniorGradingNotes?: string;
   updatedAt?: unknown;
 }
 

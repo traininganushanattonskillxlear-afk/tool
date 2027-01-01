@@ -7,6 +7,7 @@ import {
   apiGenerateVideo,
   fileToBase64,
 } from '../../lib/apiClient.ts';
+import { buildTwoLevelAssignmentPayload } from '../../lib/assignmentLevels.ts';
 import {
   createSyllabusRecord,
   logAuditEvent,
@@ -350,23 +351,16 @@ export function SyllabusUploadPanel({
         const assignRes = assignPacket.result;
         const vidRes = videoPacket.video;
 
+        const { assignment: nextAssign, answerKey: nextKey } = buildTwoLevelAssignmentPayload({
+          lessonId: firstLessonId,
+          classId: targetClassId,
+          className: activeClassName,
+          result: assignRes,
+        });
+
         await Promise.all([
-          saveAssignment({
-            lessonId: firstLessonId,
-            classId: targetClassId,
-            status: 'published',
-            difficulty: assignRes.difficulty,
-            remember: assignRes.remember,
-            understand: assignRes.understand,
-            apply: assignRes.apply,
-            think: assignRes.think,
-            creativeActivity: assignRes.creativeActivity,
-          }),
-          saveAnswerKey({
-            lessonId: firstLessonId,
-            answers: assignRes.answers,
-            gradingNotes: assignRes.gradingNotes,
-          }),
+          saveAssignment(nextAssign),
+          saveAnswerKey(nextKey),
           saveVideoContent({
             lessonId: firstLessonId,
             classId: targetClassId,

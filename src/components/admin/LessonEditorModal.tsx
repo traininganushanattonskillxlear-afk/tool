@@ -27,6 +27,10 @@ import {
   downloadLessonZip,
 } from '../../lib/apiClient.ts';
 import {
+  buildTwoLevelAssignmentPayload,
+  hasTwoLevelAssignment,
+} from '../../lib/assignmentLevels.ts';
+import {
   fetchAnswerKey,
   fetchAssignment,
   fetchLessonVersions,
@@ -382,22 +386,12 @@ export function LessonEditorModal({
         subjectName: subjectNameLabel,
         lesson: draft as unknown as Record<string, unknown>,
       });
-      const nextAssign: Omit<Assignment, 'updatedAt'> = {
+      const { assignment: nextAssign, answerKey: nextKey } = buildTwoLevelAssignmentPayload({
         lessonId: draft.id,
         classId: draft.classId,
-        status: 'published',
-        difficulty: result.difficulty,
-        remember: result.remember,
-        understand: result.understand,
-        apply: result.apply,
-        think: result.think,
-        creativeActivity: result.creativeActivity,
-      };
-      const nextKey: Omit<AnswerKey, 'updatedAt'> = {
-        lessonId: draft.id,
-        answers: result.answers,
-        gradingNotes: result.gradingNotes,
-      };
+        className: classNameLabel,
+        result,
+      });
       await Promise.all([saveAssignment(nextAssign), saveAnswerKey(nextKey)]);
       await saveLesson(
         {
@@ -418,7 +412,7 @@ export function LessonEditorModal({
       setAnswerKey(nextKey);
       setDraft((prev) => ({ ...prev, status: 'published', assignmentStatus: 'ready' }));
       onSaved();
-      setNotice('Generated daily assignment and hidden teacher Answer Key!');
+      setNotice('Generated two-level assignments (Std 4–6 & Std 7–10) with separated Answer Keys!');
     });
 
   const handleQualityCheck = () =>
@@ -944,7 +938,11 @@ export function LessonEditorModal({
             <div className="p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg">
               <div className="font-semibold text-[#0B1B4A]">Assignment & Key</div>
               <div className="text-slate-600 mt-1">
-                {assignment ? `Ready · ${answerKey?.answers?.length || 0} key items` : 'Not generated yet'}
+                {assignment
+                  ? hasTwoLevelAssignment(assignment)
+                    ? `Std 4–6 & Std 7–10 ready · ${answerKey?.juniorAnswers?.length || 0}/${answerKey?.seniorAnswers?.length || 0} keys`
+                    : `Ready · ${answerKey?.answers?.length || 0} key items`
+                  : 'Not generated yet'}
               </div>
             </div>
           </div>
