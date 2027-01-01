@@ -2,6 +2,8 @@ import { extractGeminiErrorDetails } from '../../server/gemini.ts';
 
 export interface VercelReqLike {
   method?: string;
+  url?: string;
+  query?: Record<string, string | string[] | undefined>;
   body?: unknown;
   on?: (event: string, listener: () => void) => void;
 }
