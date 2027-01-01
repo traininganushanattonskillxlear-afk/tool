@@ -64,6 +64,7 @@ import {
   fetchAssignment,
   fetchPptContent,
   fetchStudentAttendance,
+  fetchStudentProgress,
   fetchVideoContent,
   saveLesson,
   updateUserProfile,
@@ -248,6 +249,8 @@ export function StudentPortal({
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const [liveAttendance, setLiveAttendance] = useState<AttendanceRecord[]>(attendanceRecords);
+  const [liveProgress, setLiveProgress] = useState<StudentProgress[]>(progressList);
+  const [refreshingProgress, setRefreshingProgress] = useState(false);
   const [refreshingAttendance, setRefreshingAttendance] = useState(false);
   const [attendanceUpdatedAt, setAttendanceUpdatedAt] = useState<string | null>(null);
   const [updatingCoverageId, setUpdatingCoverageId] = useState<string | null>(null);
@@ -311,19 +314,39 @@ export function StudentPortal({
     }
   }, [profile.uid]);
 
+  useEffect(() => {
+    setLiveProgress(progressList);
+  }, [progressList]);
+
+  const refreshProgressNow = useCallback(async () => {
+    if (!profile.uid) return;
+    setRefreshingProgress(true);
+    try {
+      const fresh = await fetchStudentProgress(profile.uid);
+      setLiveProgress(fresh);
+    } catch {
+      // Keep current records if offline/transiently unreachable
+    } finally {
+      setRefreshingProgress(false);
+    }
+  }, [profile.uid]);
+
   const onRefreshProgressRef = useRef(onRefreshProgress);
   useEffect(() => {
     onRefreshProgressRef.current = onRefreshProgress;
   }, [onRefreshProgress]);
 
   const lastProgressSyncAtRef = useRef<number>(0);
-  const lastSyncedNavRef = useRef<string | null>(null);
-  const triggerProgressRefresh = useCallback((force = false) => {
-    const now = Date.now();
-    if (!force && now - lastProgressSyncAtRef.current < 3000) return;
-    lastProgressSyncAtRef.current = now;
-    onRefreshProgressRef.current();
-  }, []);
+  const triggerProgressRefresh = useCallback(
+    (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastProgressSyncAtRef.current < 2500) return;
+      lastProgressSyncAtRef.current = now;
+      void refreshProgressNow();
+      onRefreshProgressRef.current();
+    },
+    [refreshProgressNow]
+  );
 
   useEffect(() => {
     if (
@@ -334,16 +357,14 @@ export function StudentPortal({
       void refreshAttendanceNow();
     }
     if (
-      (activeNav === 'dashboard' ||
-        activeNav === 'curriculum' ||
-        activeNav === 'assignments' ||
-        activeNav === 'progress') &&
-      lastSyncedNavRef.current !== activeNav
+      activeNav === 'dashboard' ||
+      activeNav === 'curriculum' ||
+      activeNav === 'assignments' ||
+      activeNav === 'progress'
     ) {
-      lastSyncedNavRef.current = activeNav;
-      triggerProgressRefresh();
+      void refreshProgressNow();
     }
-  }, [activeNav, refreshAttendanceNow, triggerProgressRefresh]);
+  }, [activeNav, refreshAttendanceNow, refreshProgressNow]);
 
   useEffect(() => {
     const onVisible = () => {
@@ -463,9 +484,9 @@ export function StudentPortal({
 
   const progressMap = useMemo(() => {
     const map = new Map<string, StudentProgress>();
-    for (const p of progressList) map.set(p.lessonId, p);
+    for (const p of liveProgress) map.set(p.lessonId, p);
     return map;
-  }, [progressList]);
+  }, [liveProgress]);
 
   const completedInSubject = currentLessons.filter((l) => {
     const p = progressMap.get(l.id);
@@ -506,20 +527,13 @@ export function StudentPortal({
   );
 
   const orderedLessons = useMemo(() => classifiedLessons.map((x) => x.lesson), [classifiedLessons]);
-  const orderedProgressRecords = useMemo(
-    () =>
-      orderedLessons
-        .map((l) => progressMap.get(l.id))
-        .filter((p): p is StudentProgress => Boolean(p)),
-    [orderedLessons, progressMap]
-  );
   const assignmentScoreStats = useMemo(
-    () => computeStudentAssignmentScoreStats(orderedProgressRecords),
-    [orderedProgressRecords]
+    () => computeStudentAssignmentScoreStats(liveProgress),
+    [liveProgress]
   );
 
   // Automatically check & save scores for a student's own submitted assignments whenever they open their portal.
-  // Runs under the student's own account so it persists cross-device immediately with the live Firestore rules.
+  // Runs across ALL liveProgress entries under the student's own account so scores persist cross-device immediately.
   const [autoSyncStatus, setAutoSyncStatus] = useState<{
     running: boolean;
     done: number;
@@ -529,24 +543,23 @@ export function StudentPortal({
   const autoSyncRunningRef = useRef(false);
 
   useEffect(() => {
-    if (isStaff || autoSyncRunningRef.current || orderedLessons.length === 0) return;
+    if (autoSyncRunningRef.current || liveProgress.length === 0 || lessons.length === 0) return;
 
-    const candidates = orderedLessons.filter((l) => {
-      const p = progressMap.get(l.id);
-      if (!p) return false;
+    const candidates = liveProgress.filter((p) => {
+      if (isStaff && p.studentId !== profile.uid) return false;
+      const lesson = lessons.find((l) => l.id === p.lessonId);
+      if (!lesson) return false;
       const hasResp = Object.entries(p.assignmentResponses || {}).some(
         ([k, v]) => !k.startsWith('_') && String(v || '').trim().length > 0
       );
       if (!p.assignmentSubmitted && !hasResp) return false;
       const existingCheck = parseAutoCheckResult(p.assignmentResponses);
-      if (existingCheck && !autoSyncAttemptedRef.current.has(`${l.id}_${existingCheck.signature}`)) {
-        return false;
-      }
-      const attemptKey = `${l.id}_${Object.entries(p.assignmentResponses || {})
+      if (existingCheck) return false;
+      const attemptKey = `${p.lessonId}_${Object.entries(p.assignmentResponses || {})
         .filter(([k]) => !k.startsWith('_'))
         .map(([k, v]) => `${k}:${v}`)
         .join('|')}`;
-      return !existingCheck && !autoSyncAttemptedRef.current.has(attemptKey);
+      return !autoSyncAttemptedRef.current.has(attemptKey);
     });
 
     if (candidates.length === 0) return;
@@ -560,9 +573,10 @@ export function StudentPortal({
       try {
         for (let i = 0; i < candidates.length; i += 1) {
           if (cancelled) break;
-          const l = candidates[i];
-          const p = progressMap.get(l.id);
-          if (!p) continue;
+          const p = candidates[i];
+          const l = lessons.find((item) => item.id === p.lessonId);
+          if (!l) continue;
+
           const attemptKey = `${l.id}_${Object.entries(p.assignmentResponses || {})
             .filter(([k]) => !k.startsWith('_'))
             .map(([k, v]) => `${k}:${v}`)
@@ -573,16 +587,19 @@ export function StudentPortal({
           const assignmentDoc = await fetchAssignment(l.id).catch(() => null);
           if (!assignmentDoc || cancelled) continue;
 
-          const resolved = resolveAssignmentForBand(assignmentDoc, null, studentBand);
+          const savedStd = p.assignmentResponses?._std;
+          const targetBand =
+            savedStd === 'senior' || savedStd === 'junior' ? savedStd : studentBand;
+          const resolved = resolveAssignmentForBand(assignmentDoc, null, targetBand);
           const items = collectAssignmentCheckItems(
             resolved.assignment,
             p.assignmentResponses,
-            studentBand,
-            true
+            targetBand,
+            !isStaff
           );
           if (!hasAnyWrittenAnswer(items)) continue;
 
-          const signature = computeResponseSignature(studentBand, items);
+          const signature = computeResponseSignature(targetBand, items);
           const existingCheck = parseAutoCheckResult(p.assignmentResponses);
           if (existingCheck && existingCheck.signature === signature) continue;
 
@@ -590,7 +607,7 @@ export function StudentPortal({
             const { evaluation } = await apiCheckAssignment({
               className: studentClassLabel,
               subjectName: 'AI Courses',
-              band: studentBand,
+              band: targetBand,
               lesson: {
                 title: l.title,
                 subtopic: l.subtopic,
@@ -609,9 +626,17 @@ export function StudentPortal({
             };
             const nextResponses: Record<string, string> = {
               ...(p.assignmentResponses || {}),
-              _std: studentBand,
+              _std: targetBand,
               [AUTO_CHECK_META_KEY]: serializeAutoCheckResult(finalResult),
             };
+            // Reflect immediately in local state so scores show right away in Progress & Assignments
+            setLiveProgress((prev) =>
+              prev.map((row) =>
+                row.id === p.id
+                  ? { ...row, assignmentSubmitted: true, assignmentResponses: nextResponses }
+                  : row
+              )
+            );
             await upsertStudentProgress({
               studentId: profile.uid,
               lesson: l,
@@ -628,7 +653,7 @@ export function StudentPortal({
           }
         }
         if (updatedCount > 0 && !cancelled) {
-          triggerProgressRefresh(true);
+          onRefreshProgressRef.current();
         }
       } finally {
         autoSyncRunningRef.current = false;
@@ -641,7 +666,7 @@ export function StudentPortal({
     return () => {
       cancelled = true;
     };
-  }, [isStaff, orderedLessons, progressMap, studentBand, studentClassLabel, profile.uid, triggerProgressRefresh]);
+  }, [isStaff, liveProgress, lessons, studentBand, studentClassLabel, profile.uid]);
 
   const explorerItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_explorer');
   const creatorItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_creator');
@@ -1059,7 +1084,7 @@ export function StudentPortal({
                   </div>
                   <div className="flex items-center justify-between text-xs text-slate-500 mt-3 tabular-nums">
                     <span>{completedInSubject} / {currentLessons.length} days completed</span>
-                    <span>{progressList.filter((p) => p.bookmarked).length} bookmarked</span>
+                    <span>{liveProgress.filter((p) => p.bookmarked).length} bookmarked</span>
                   </div>
                   <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
                     <span className="text-slate-500">Assignment Score</span>
@@ -2560,7 +2585,7 @@ export function StudentPortal({
 
       {/* PROGRESS */}
       {activeNav === 'progress' && (() => {
-        const quizScores = progressList
+        const quizScores = liveProgress
           .map((p) => p.score)
           .filter((s): s is number => typeof s === 'number' && Number.isFinite(s));
         const avgQuiz =
@@ -2573,7 +2598,7 @@ export function StudentPortal({
             ? `${Math.round((attendedCount / liveAttendance.length) * 100)}%`
             : '—';
 
-        const overallCompletion = computeOverallCourseCompletion(orderedLessons, progressList);
+        const overallCompletion = computeOverallCourseCompletion(orderedLessons, liveProgress);
         const courseCertData: CertificateData = {
           studentName: profile.name,
           className: selectedClassName || 'Class A',
@@ -2581,6 +2606,15 @@ export function StudentPortal({
           registerNumber: studentDirEntry?.registerNumber || undefined,
           schoolName: studentDirEntry?.schoolName || undefined,
         };
+
+        const orderedIdSet = new Set(orderedLessons.map((l) => l.id));
+        const extraProgressRows = liveProgress.filter(
+          (p) =>
+            !orderedIdSet.has(p.lessonId) &&
+            (p.assignmentSubmitted ||
+              typeof p.score === 'number' ||
+              Boolean(parseAutoCheckResult(p.assignmentResponses)))
+        );
 
         return (
           <div className="space-y-6">
@@ -2591,7 +2625,24 @@ export function StudentPortal({
                   Automatically updated from your lessons, quizzes, assignments, and attendance.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => triggerProgressRefresh(true)}
+                disabled={refreshingProgress}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingProgress ? 'animate-spin' : ''}`} />
+                {refreshingProgress ? 'Refreshing…' : 'Refresh Scores'}
+              </button>
             </div>
+            {autoSyncStatus.running && (
+              <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-2.5 flex items-center gap-2 text-xs text-[#0B1B4A]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#0284C7] shrink-0" />
+                <span>
+                  Auto-checking your submitted assignments ({autoSyncStatus.done}/{autoSyncStatus.total})… Scores will appear here automatically.
+                </span>
+              </div>
+            )}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500 mb-1">
@@ -2606,7 +2657,10 @@ export function StudentPortal({
                 <div className="text-xs text-slate-500 mb-1">Assignments Submitted</div>
                 <div className="font-display text-3xl font-bold text-[#65A30D] tabular-nums">
                   {assignmentScoreStats.submittedCount}
-                  <span className="text-sm font-medium text-slate-400"> / {orderedLessons.length}</span>
+                  <span className="text-sm font-medium text-slate-400">
+                    {' '}
+                    / {Math.max(orderedLessons.length, assignmentScoreStats.submittedCount)}
+                  </span>
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -2730,7 +2784,7 @@ export function StudentPortal({
               <div className="px-6 py-4 border-b border-slate-100">
                 <h2 className="font-display text-lg font-bold text-[#0B1B4A]">Lesson Progress History</h2>
               </div>
-              {currentLessons.length === 0 ? (
+              {currentLessons.length === 0 && extraProgressRows.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500">
                   No lessons available for {selectedClassName} · {selectedSubjectName} yet.
                 </div>
@@ -2802,6 +2856,48 @@ export function StudentPortal({
                                 }
                                 return 'not started';
                               })()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {extraProgressRows.map((p) => {
+                        const matchedLesson = lessons.find((item) => item.id === p.lessonId);
+                        const ac = parseAutoCheckResult(p.assignmentResponses);
+                        return (
+                          <tr
+                            key={`extra_${p.id}`}
+                            onClick={() => matchedLesson && openLesson(matchedLesson.id, 'assignment')}
+                            className={matchedLesson ? 'hover:bg-slate-50 cursor-pointer' : ''}
+                          >
+                            <td className="px-6 py-3 font-mono text-xs tabular-nums">
+                              Day {matchedLesson?.dayNumber ?? p.dayNumber ?? '?'}
+                            </td>
+                            <td className="px-6 py-3 font-medium text-[#0B1B4A]">
+                              {matchedLesson?.title || p.lessonId}
+                            </td>
+                            <td className="px-6 py-3 text-xs">{p.theoryCompleted ? 'Done ✓' : '—'}</td>
+                            <td className="px-6 py-3 text-xs">{p.pptViewed ? 'Viewed ✓' : '—'}</td>
+                            <td className="px-6 py-3 font-mono text-xs text-[#0284C7] font-semibold tabular-nums">
+                              {typeof p.score === 'number' ? `${p.score}%` : '—'}
+                            </td>
+                            <td className="px-6 py-3 text-xs">{p.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}</td>
+                            <td className="px-6 py-3 text-xs whitespace-nowrap">
+                              {ac ? (
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded border font-mono font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                                    ac.scorePercent
+                                  )}`}
+                                >
+                                  {ac.scorePercent}% ({ac.correctCount}/{ac.totalQuestions})
+                                </span>
+                              ) : p.assignmentSubmitted ? (
+                                <span className="text-amber-700 font-medium">Check pending</span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                            <td className="px-6 py-3 text-xs font-medium text-slate-700 capitalize">
+                              {p.status.replace('_', ' ')}
                             </td>
                           </tr>
                         );

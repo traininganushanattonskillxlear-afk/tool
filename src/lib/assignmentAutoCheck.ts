@@ -96,13 +96,24 @@ export function hasAnyWrittenAnswer(items: AssignmentCheckItemInput[]): boolean 
 }
 
 export function parseAutoCheckResult(
-  responses?: Record<string, string>
+  responses?: Record<string, unknown>
 ): AssignmentAutoCheckResult | null {
   const raw = responses?.[AUTO_CHECK_META_KEY];
-  if (!raw || typeof raw !== 'string') return null;
+  if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as AssignmentAutoCheckResult;
+    const parsed = (
+      typeof raw === 'string' ? JSON.parse(raw) : raw
+    ) as AssignmentAutoCheckResult;
     if (!parsed || !Array.isArray(parsed.results)) return null;
+    if (typeof parsed.scorePercent !== 'number' || !Number.isFinite(parsed.scorePercent)) {
+      const total = parsed.totalQuestions || parsed.results.length;
+      const correct = parsed.correctCount ?? parsed.results.filter((r) => r.status === 'correct').length;
+      const partial = parsed.partialCount ?? parsed.results.filter((r) => r.status === 'partial').length;
+      parsed.totalQuestions = total;
+      parsed.correctCount = correct;
+      parsed.partialCount = partial;
+      parsed.scorePercent = total > 0 ? Math.round(((correct + partial * 0.5) / total) * 100) : 0;
+    }
     return parsed;
   } catch {
     return null;
