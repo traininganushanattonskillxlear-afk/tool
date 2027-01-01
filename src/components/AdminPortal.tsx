@@ -2396,6 +2396,7 @@ export function AdminPortal({
           progressRecords={allProgress.filter((p) => p.studentId === selectedStudent.uid)}
           attendanceRecords={attendanceRecords.filter((r) => r.studentId === selectedStudent.uid)}
           initialTab={selectedStudentTab}
+          onProgressUpdated={() => void onRefreshAll()}
           onClose={() => {
             setSelectedStudent(null);
             setSelectedStudentTab('report');

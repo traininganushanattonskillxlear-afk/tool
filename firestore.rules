@@ -319,7 +319,7 @@ service cloud.firestore {
     function isValidProgress(data) {
       return data.keys().hasAll(['studentId', 'lessonId', 'classId', 'subjectId', 'status', 'theoryCompleted', 'pptViewed', 'assignmentSubmitted', 'bookmarked', 'updatedAt'])
         && data.keys().hasOnly(['studentId', 'lessonId', 'classId', 'subjectId', 'chapterId', 'dayNumber', 'status', 'theoryCompleted', 'pptViewed', 'assignmentSubmitted', 'bookmarked', 'assignmentResponses', 'score', 'completedAt', 'updatedAt'])
-        && data.studentId is string && data.studentId == request.auth.uid
+        && data.studentId is string && (data.studentId == request.auth.uid || isStaff())
         && data.lessonId is string && isValidId(data.lessonId)
         && data.classId is string && isValidId(data.classId)
         && data.subjectId is string && isValidId(data.subjectId)
@@ -585,7 +585,7 @@ service cloud.firestore {
 
       allow update: if isValidId(progressId)
         && isSignedIn()
-        && existing().studentId == request.auth.uid
+        && (existing().studentId == request.auth.uid || isStaff())
         && isValidProgress(incoming())
         && incoming().studentId == existing().studentId
         && incoming().lessonId == existing().lessonId

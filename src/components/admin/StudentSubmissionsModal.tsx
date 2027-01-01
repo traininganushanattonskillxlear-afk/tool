@@ -1,11 +1,43 @@
-import { Award, ClipboardCheck, ListChecks, Lock, X } from 'lucide-react';
-import { useState } from 'react';
-import { lookupCheckForQuestion, parseAutoCheckResult } from '../../lib/assignmentAutoCheck.ts';
+import {
+  AlertCircle,
+  Award,
+  CheckCircle2,
+  ClipboardCheck,
+  ListChecks,
+  Loader2,
+  Lock,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiCheckAssignment } from '../../lib/apiClient.ts';
+import {
+  AUTO_CHECK_META_KEY,
+  collectAssignmentCheckItems,
+  computeResponseSignature,
+  getAssignmentScoreBadgeClass,
+  getAssignmentScoreTextClass,
+  hasAnyWrittenAnswer,
+  lookupCheckForQuestion,
+  normalizeQuestionKey,
+  parseAutoCheckResult,
+  serializeAutoCheckResult,
+} from '../../lib/assignmentAutoCheck.ts';
+import {
+  getAssignmentBandForClass,
+  resolveAssignmentForBand,
+} from '../../lib/assignmentLevels.ts';
 import {
   computeOverallCourseCompletion,
   getCourseLessonsForClass,
 } from '../../lib/courseCompletion.ts';
+import {
+  fetchAssignment,
+  upsertStudentProgress,
+} from '../../lib/curriculumService.ts';
 import type {
+  AssignmentAutoCheckResult,
+  AssignmentBand,
   AttendanceRecord,
   ClassLevel,
   Lesson,
@@ -23,6 +55,7 @@ interface StudentSubmissionsModalProps {
   progressRecords: StudentProgress[];
   attendanceRecords: AttendanceRecord[];
   initialTab?: 'report' | 'certificate';
+  onProgressUpdated?: () => void;
   onClose: () => void;
 }
 
@@ -34,15 +67,64 @@ export function StudentSubmissionsModal({
   progressRecords,
   attendanceRecords,
   initialTab = 'report',
+  onProgressUpdated,
   onClose,
 }: StudentSubmissionsModalProps) {
   const [activeTab, setActiveTab] = useState<'report' | 'certificate'>(initialTab);
+  const [checkingState, setCheckingState] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    currentTitle: string;
+  }>({ running: false, done: 0, total: 0, currentTitle: '' });
+  const [checkedOverrides, setCheckedOverrides] = useState<
+    Record<string, AssignmentAutoCheckResult>
+  >({});
+  const [questionsByLesson, setQuestionsByLesson] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [statusNotice, setStatusNotice] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+
+  const runningRef = useRef(false);
+  const autoTriggeredRef = useRef(false);
+
   const className = classes.find((c) => c.id === student.classId)?.className || 'Class 4';
+  const defaultBand: AssignmentBand = getAssignmentBandForClass(className);
   const classLessons = getCourseLessonsForClass(lessons, student.classId);
   const overallCompletion = computeOverallCourseCompletion(classLessons, progressRecords);
   const completedCount = overallCompletion.completedDays;
   const pptViewedCount = progressRecords.filter((p) => p.pptViewed).length;
   const assignmentsCount = progressRecords.filter((p) => p.assignmentSubmitted).length;
+
+  const getEffectiveAutoCheck = useCallback(
+    (p: StudentProgress): AssignmentAutoCheckResult | null =>
+      checkedOverrides[p.id] || parseAutoCheckResult(p.assignmentResponses),
+    [checkedOverrides]
+  );
+
+  const assignmentScoreStats = useMemo(() => {
+    let checked = 0;
+    let sum = 0;
+    let right = 0;
+    let totalQ = 0;
+    for (const p of progressRecords) {
+      const ac = checkedOverrides[p.id] || parseAutoCheckResult(p.assignmentResponses);
+      if (!ac) continue;
+      checked += 1;
+      sum += ac.scorePercent;
+      right += ac.correctCount;
+      totalQ += ac.totalQuestions;
+    }
+    return {
+      checked,
+      avg: checked > 0 ? Math.round(sum / checked) : null,
+      right,
+      totalQ,
+    };
+  }, [progressRecords, checkedOverrides]);
 
   const quizScores = progressRecords
     .map((p) => p.score)
@@ -62,6 +144,199 @@ export function StudentSubmissionsModal({
   const sortedProgress = [...progressRecords].sort(
     (a, b) => (a.dayNumber ?? 999) - (b.dayNumber ?? 999)
   );
+
+  const runAssignmentAutoCheck = useCallback(
+    async (forceRecheck = false) => {
+      if (runningRef.current) return;
+      const targets = sortedProgress.filter((p) => {
+        const hasResp = Object.entries(p.assignmentResponses || {}).some(
+          ([k, v]) => !k.startsWith('_') && String(v || '').trim().length > 0
+        );
+        return Boolean(p.assignmentSubmitted || hasResp);
+      });
+
+      if (targets.length === 0) {
+        if (forceRecheck) {
+          setStatusNotice({
+            tone: 'warn',
+            text: 'No submitted assignments found yet for this student.',
+          });
+        }
+        return;
+      }
+
+      runningRef.current = true;
+      setCheckingState({
+        running: true,
+        done: 0,
+        total: targets.length,
+        currentTitle: '',
+      });
+      if (forceRecheck) setStatusNotice(null);
+
+      let checkedNow = 0;
+      let savedCount = 0;
+      let saveBlocked = false;
+      let failedCount = 0;
+      const newQuestionsMap: Record<string, Record<string, string>> = {};
+
+      try {
+        for (let i = 0; i < targets.length; i += 1) {
+          const p = targets[i];
+          const lesson = lessons.find((l) => l.id === p.lessonId);
+          const title = lesson?.title || p.lessonId;
+          setCheckingState({
+            running: true,
+            done: i,
+            total: targets.length,
+            currentTitle: title,
+          });
+
+          if (!lesson) continue;
+
+          const assignmentDoc = await fetchAssignment(lesson.id).catch(() => null);
+          if (!assignmentDoc) continue;
+
+          const savedStd = p.assignmentResponses?._std;
+          const band: AssignmentBand =
+            savedStd === 'senior' || savedStd === 'junior' ? savedStd : defaultBand;
+          const resolved = resolveAssignmentForBand(assignmentDoc, null, band);
+          const items = collectAssignmentCheckItems(
+            resolved.assignment,
+            p.assignmentResponses,
+            band,
+            false
+          );
+
+          const promptLookup: Record<string, string> = {};
+          for (const item of items) {
+            promptLookup[normalizeQuestionKey(item.id)] = item.prompt;
+          }
+          newQuestionsMap[lesson.id] = promptLookup;
+          setQuestionsByLesson((prev) => ({
+            ...prev,
+            [lesson.id]: promptLookup,
+          }));
+
+          if (!hasAnyWrittenAnswer(items)) continue;
+
+          const signature = computeResponseSignature(band, items);
+          const existingCheck =
+            checkedOverrides[p.id] || parseAutoCheckResult(p.assignmentResponses);
+          if (!forceRecheck && existingCheck && existingCheck.signature === signature) {
+            continue;
+          }
+
+          try {
+            const { evaluation } = await apiCheckAssignment({
+              className,
+              subjectName: 'AI Courses',
+              band,
+              lesson: {
+                title: lesson.title,
+                subtopic: lesson.subtopic,
+                definition: lesson.definition,
+                simplerExplanation: lesson.simplerExplanation,
+                detailedExplanation: lesson.detailedExplanation,
+                takeaways: lesson.takeaways,
+              },
+              items,
+            });
+
+            const finalResult: AssignmentAutoCheckResult = {
+              ...evaluation,
+              signature,
+            };
+            checkedNow += 1;
+
+            setCheckedOverrides((prev) => ({
+              ...prev,
+              [p.id]: finalResult,
+            }));
+
+            const nextResponses: Record<string, string> = {
+              ...(p.assignmentResponses || {}),
+              _std: band,
+              [AUTO_CHECK_META_KEY]: serializeAutoCheckResult(finalResult),
+            };
+
+            try {
+              await upsertStudentProgress({
+                studentId: student.uid,
+                lesson,
+                existing: p,
+                patch: {
+                  assignmentSubmitted: true,
+                  assignmentResponses: nextResponses,
+                },
+              });
+              savedCount += 1;
+            } catch {
+              saveBlocked = true;
+            }
+          } catch {
+            failedCount += 1;
+          }
+        }
+
+        if (Object.keys(newQuestionsMap).length > 0 && savedCount > 0) {
+          onProgressUpdated?.();
+        }
+
+        if (saveBlocked && checkedNow > 0) {
+          setStatusNotice({
+            tone: 'warn',
+            text: `Checked ${checkedNow} assignment${checkedNow === 1 ? '' : 's'} and calculated scores below. To push admin-triggered scores straight into the student's portal automatically, publish the updated firestore.rules in Firebase Console.`,
+          });
+        } else if (failedCount > 0) {
+          setStatusNotice({
+            tone: 'error',
+            text: `Checked ${checkedNow} assignment${checkedNow === 1 ? '' : 's'}, but ${failedCount} could not be checked right now. Click Re-check Assignments to retry.`,
+          });
+        } else if (checkedNow > 0) {
+          setStatusNotice({
+            tone: 'ok',
+            text: `Auto-checked ${checkedNow} assignment${checkedNow === 1 ? '' : 's'} (Question + Answer). Scores and feedback are now synced to ${student.name}'s Student Portal.`,
+          });
+        } else if (forceRecheck) {
+          setStatusNotice({
+            tone: 'ok',
+            text: 'All submitted assignments are already checked and up to date.',
+          });
+        }
+      } finally {
+        runningRef.current = false;
+        setCheckingState({
+          running: false,
+          done: targets.length,
+          total: targets.length,
+          currentTitle: '',
+        });
+      }
+    },
+    [
+      sortedProgress,
+      lessons,
+      defaultBand,
+      className,
+      student.uid,
+      student.name,
+      checkedOverrides,
+      onProgressUpdated,
+    ]
+  );
+
+  useEffect(() => {
+    if (initialTab === 'report' && !autoTriggeredRef.current) {
+      autoTriggeredRef.current = true;
+      void runAssignmentAutoCheck(false);
+    }
+  }, [initialTab, runAssignmentAutoCheck]);
+
+  const handleClickPerformanceReport = () => {
+    setActiveTab('report');
+    void runAssignmentAutoCheck(false);
+  };
 
   const certData: CertificateData = {
     studentName: student.name,
@@ -95,13 +370,15 @@ export function StudentSubmissionsModal({
             <div className="inline-flex bg-[#EEF4FB] p-0.5 rounded-lg">
               <button
                 type="button"
-                onClick={() => setActiveTab('report')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
+                onClick={handleClickPerformanceReport}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer transition-colors ${
                   activeTab === 'report'
                     ? 'bg-[#0B1B4A] text-white'
                     : 'text-[#0B1B4A]/70 hover:text-[#0B1B4A]'
                 }`}
+                title="Check assignment questions & answers and update student scores"
               >
+                {checkingState.running && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 Performance Report
               </button>
               <button
@@ -113,7 +390,11 @@ export function StudentSubmissionsModal({
                     : 'text-[#0B1B4A]/70 hover:text-[#0B1B4A]'
                 }`}
               >
-                <Award className={`w-3.5 h-3.5 ${overallCompletion.isCompleted ? 'text-[#FBB03B]' : 'text-slate-400'}`} />
+                <Award
+                  className={`w-3.5 h-3.5 ${
+                    overallCompletion.isCompleted ? 'text-[#FBB03B]' : 'text-slate-400'
+                  }`}
+                />
                 Certificate
                 {!overallCompletion.isCompleted && <Lock className="w-3 h-3 opacity-70" />}
               </button>
@@ -144,7 +425,9 @@ export function StudentSubmissionsModal({
                       Certificate Locked — Overall Course Incomplete
                     </h3>
                     <p className="text-sm text-slate-700 leading-relaxed">
-                      Certificates are generated <strong>only after completing the overall course</strong> (all days across <strong>AI Explorer &amp; AI Creator</strong>), not for individual assignments.
+                      Certificates are generated{' '}
+                      <strong>only after completing the overall course</strong> (all days across{' '}
+                      <strong>AI Explorer &amp; AI Creator</strong>), not for individual assignments.
                     </p>
                   </div>
                 </div>
@@ -154,7 +437,8 @@ export function StudentSubmissionsModal({
                       {student.name} · {className}
                     </span>
                     <span className="font-mono text-[#0284C7] tabular-nums">
-                      {overallCompletion.completedDays} / {overallCompletion.totalDays} days ({overallCompletion.pct}%)
+                      {overallCompletion.completedDays} / {overallCompletion.totalDays} days (
+                      {overallCompletion.pct}%)
                     </span>
                   </div>
                   <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
@@ -166,19 +450,24 @@ export function StudentSubmissionsModal({
                   <p className="text-xs text-slate-600">
                     {overallCompletion.totalDays === 0
                       ? 'No published course days are available for this class yet.'
-                      : `${overallCompletion.remainingDays} course ${overallCompletion.remainingDays === 1 ? 'day' : 'days'} remaining before the overall course certificate can be generated.`}
+                      : `${overallCompletion.remainingDays} course ${
+                          overallCompletion.remainingDays === 1 ? 'day' : 'days'
+                        } remaining before the overall course certificate can be generated.`}
                   </p>
                 </div>
               </div>
             )
           ) : (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5">
                   <div className="text-xs text-slate-500">Days Done</div>
                   <div className="font-display text-xl font-bold text-[#0B1B4A] tabular-nums">
                     {completedCount}
-                    <span className="text-xs font-medium text-slate-400"> / {classLessons.length}</span>
+                    <span className="text-xs font-medium text-slate-400">
+                      {' '}
+                      / {classLessons.length}
+                    </span>
                   </div>
                 </div>
                 <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5">
@@ -194,12 +483,29 @@ export function StudentSubmissionsModal({
                   </div>
                 </div>
                 <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5">
+                  <div className="text-xs text-slate-500">Assignment Avg</div>
+                  <div
+                    className={`font-display text-xl font-bold tabular-nums ${
+                      assignmentScoreStats.avg !== null
+                        ? getAssignmentScoreTextClass(assignmentScoreStats.avg)
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {assignmentScoreStats.avg !== null ? `${assignmentScoreStats.avg}%` : '—'}
+                  </div>
+                  {assignmentScoreStats.checked > 0 && (
+                    <div className="text-[10px] text-slate-500 tabular-nums">
+                      {assignmentScoreStats.right}/{assignmentScoreStats.totalQ} right
+                    </div>
+                  )}
+                </div>
+                <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5">
                   <div className="text-xs text-slate-500">Quiz Average</div>
                   <div className="font-display text-xl font-bold text-amber-600 tabular-nums">
                     {avgQuiz !== null ? `${avgQuiz}%` : '—'}
                   </div>
                 </div>
-                <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5 col-span-2 sm:col-span-1">
+                <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-3.5">
                   <div className="text-xs text-slate-500">Attendance</div>
                   <div className="font-display text-xl font-bold text-[#F15A29] tabular-nums">
                     {attendancePct !== null ? `${attendancePct}%` : '—'}
@@ -207,11 +513,57 @@ export function StudentSubmissionsModal({
                 </div>
               </div>
 
+              {checkingState.running && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 flex items-center gap-2.5 text-xs text-[#0B1B4A]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#0284C7] shrink-0" />
+                  <span>
+                    Checking assignment questions &amp; answers ({checkingState.done}/
+                    {checkingState.total})
+                    {checkingState.currentTitle ? ` — ${checkingState.currentTitle}` : ''}…
+                  </span>
+                </div>
+              )}
+
+              {statusNotice && !checkingState.running && (
+                <div
+                  className={`rounded-xl border px-4 py-3 flex items-start gap-2.5 text-xs ${
+                    statusNotice.tone === 'ok'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                      : statusNotice.tone === 'warn'
+                        ? 'border-amber-200 bg-amber-50 text-amber-900'
+                        : 'border-red-200 bg-red-50 text-red-900'
+                  }`}
+                >
+                  {statusNotice.tone === 'ok' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{statusNotice.text}</span>
+                </div>
+              )}
+
               <div className="space-y-3">
-                <h3 className="font-display text-sm font-bold text-[#0B1B4A] flex items-center gap-2">
-                  <ClipboardCheck className="w-4 h-4 text-[#0284C7]" />
-                  Day-Wise Lessons, Quizzes &amp; Assignments ({sortedProgress.length})
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-[#0B1B4A] flex items-center gap-2">
+                    <ClipboardCheck className="w-4 h-4 text-[#0284C7]" />
+                    Day-Wise Lessons, Quizzes &amp; Assignments ({sortedProgress.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => void runAssignmentAutoCheck(true)}
+                    disabled={checkingState.running || sortedProgress.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#0284C7] bg-sky-50 text-[#0284C7] hover:bg-sky-100 cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingState.running ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    Re-check Assignments &amp; Update Score
+                  </button>
+                </div>
+
                 {sortedProgress.length === 0 ? (
                   <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-xl p-6 text-center">
                     No lesson activity, quiz attempts, or assignment submissions recorded yet.
@@ -219,10 +571,11 @@ export function StudentSubmissionsModal({
                 ) : (
                   sortedProgress.map((p) => {
                     const lesson = lessons.find((l) => l.id === p.lessonId);
-                    const responses = Object.entries(p.assignmentResponses || {}).filter(([k, val]) =>
-                      !k.startsWith('_') && String(val || '').trim()
+                    const responses = Object.entries(p.assignmentResponses || {}).filter(
+                      ([k, val]) => !k.startsWith('_') && String(val || '').trim()
                     );
-                    const autoCheck = parseAutoCheckResult(p.assignmentResponses);
+                    const autoCheck = getEffectiveAutoCheck(p);
+                    const questionMap = lesson ? questionsByLesson[lesson.id] || {} : {};
                     return (
                       <div
                         key={p.id}
@@ -258,58 +611,99 @@ export function StudentSubmissionsModal({
                             {autoCheck && (
                               <>
                                 <span className="text-slate-300">|</span>
-                                <span className="font-semibold text-emerald-700 tabular-nums">
-                                  Auto-Check {autoCheck.scorePercent}%
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded border font-mono font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                                    autoCheck.scorePercent
+                                  )}`}
+                                >
+                                  Score: {autoCheck.scorePercent}% ({autoCheck.correctCount}/
+                                  {autoCheck.totalQuestions})
                                 </span>
                               </>
                             )}
                             <span className="text-slate-300">|</span>
                             <span
                               className={
-                                p.assignmentSubmitted ? 'text-emerald-700 font-medium' : 'text-amber-600'
+                                p.assignmentSubmitted
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-amber-600'
                               }
                             >
                               {p.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
                             </span>
                           </div>
                         </div>
+
+                        {autoCheck?.overallFeedback && (
+                          <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-700">
+                            <span className="font-semibold text-[#0B1B4A]">Auto-Check Summary: </span>
+                            {autoCheck.overallFeedback}
+                          </div>
+                        )}
+
                         {responses.length > 0 && (
-                          <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                          <div className="pt-2 border-t border-slate-100 space-y-2">
                             <div className="text-[11px] font-semibold text-slate-500 flex items-center gap-1">
                               <ListChecks className="w-3.5 h-3.5" />
-                              Submitted Assignment Responses
+                              Assignment Questions &amp; Student Answers
                             </div>
                             {responses.map(([qId, answer]) => {
                               const check = lookupCheckForQuestion(autoCheck, qId);
+                              const cleanId = qId.replace(/^(junior|senior)_/i, '');
+                              const questionPrompt = questionMap[normalizeQuestionKey(qId)];
                               return (
-                                <div key={qId} className="text-xs bg-[#F8FAFC] rounded-lg px-3 py-2 space-y-1">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div>
-                                      <span className="font-mono font-semibold text-[#0B1B4A] mr-2">
-                                        {qId.replace(/^(junior|senior)_/i, '')}:
-                                      </span>
-                                      <span className="text-slate-700 whitespace-pre-wrap">{answer}</span>
+                                <div
+                                  key={qId}
+                                  className="text-xs bg-[#F8FAFC] border border-slate-200/70 rounded-lg px-3 py-2.5 space-y-1.5"
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="space-y-1 min-w-0 flex-1">
+                                      {questionPrompt && (
+                                        <div className="text-[11px] font-semibold text-[#0B1B4A]">
+                                          <span className="font-mono text-[#0284C7] mr-1.5">
+                                            {cleanId}.
+                                          </span>
+                                          {questionPrompt}
+                                        </div>
+                                      )}
+                                      <div>
+                                        <span className="font-mono font-semibold text-[#0B1B4A] mr-1.5">
+                                          {questionPrompt ? 'Answer:' : `${cleanId}:`}
+                                        </span>
+                                        <span className="text-slate-700 whitespace-pre-wrap">
+                                          {answer}
+                                        </span>
+                                      </div>
                                     </div>
                                     {check && (
                                       <span
-                                        className={`px-1.5 py-0.5 text-[10px] font-bold rounded shrink-0 ${
+                                        className={`px-2 py-0.5 text-[10px] font-bold rounded shrink-0 ${
                                           check.status === 'correct'
                                             ? 'bg-emerald-100 text-emerald-800'
                                             : check.status === 'partial'
                                               ? 'bg-amber-100 text-amber-800'
-                                              : 'bg-red-100 text-red-800'
+                                              : check.status === 'wrong'
+                                                ? 'bg-red-100 text-red-800'
+                                                : 'bg-slate-200 text-slate-700'
                                         }`}
                                       >
                                         {check.status === 'correct'
                                           ? 'Correct ✓'
                                           : check.status === 'partial'
                                             ? 'Partial'
-                                            : 'Wrong ✗'}
+                                            : check.status === 'wrong'
+                                              ? 'Wrong ✗'
+                                              : 'Not Answered'}
                                       </span>
                                     )}
                                   </div>
+                                  {check?.feedback && (
+                                    <div className="text-[11px] text-slate-600 leading-relaxed">
+                                      {check.feedback}
+                                    </div>
+                                  )}
                                   {check && check.status !== 'correct' && check.correctAnswer && (
-                                    <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-1">
+                                    <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
                                       <strong>Correct Answer:</strong> {check.correctAnswer}
                                     </div>
                                   )}
@@ -347,7 +741,9 @@ export function StudentSubmissionsModal({
                         {attendanceRecords.map((r) => (
                           <tr key={r.id}>
                             <td className="px-4 py-2 font-mono tabular-nums">{r.date}</td>
-                            <td className="px-4 py-2 capitalize font-medium text-[#0B1B4A]">{r.status}</td>
+                            <td className="px-4 py-2 capitalize font-medium text-[#0B1B4A]">
+                              {r.status}
+                            </td>
                             <td className="px-4 py-2 text-slate-600">{r.note || '—'}</td>
                             <td className="px-4 py-2 text-slate-500">{r.markedByName}</td>
                           </tr>
