@@ -377,6 +377,30 @@ export interface StudentProgress {
   updatedAt?: unknown;
 }
 
+export type AssignmentCheckStatus = 'correct' | 'partial' | 'wrong' | 'unanswered';
+
+export interface AssignmentQuestionCheck {
+  id: string;
+  section: string;
+  status: AssignmentCheckStatus;
+  feedback: string;
+  correctAnswer: string;
+}
+
+export interface AssignmentAutoCheckResult {
+  band: AssignmentBand;
+  checkedAt: string;
+  totalQuestions: number;
+  correctCount: number;
+  partialCount: number;
+  wrongCount: number;
+  unansweredCount: number;
+  scorePercent: number;
+  overallFeedback: string;
+  signature: string;
+  results: AssignmentQuestionCheck[];
+}
+
 export interface AuditLog {
   id: string;
   actorId: string;

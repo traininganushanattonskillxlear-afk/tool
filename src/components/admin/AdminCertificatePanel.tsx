@@ -1,10 +1,16 @@
-import { Award, RotateCcw } from 'lucide-react';
+import { Award, CheckCircle2, Lock, RotateCcw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { mergeClassesWithDefaults } from '../../lib/classOptions.ts';
+import {
+  computeOverallCourseCompletion,
+  getCourseLessonsForClass,
+} from '../../lib/courseCompletion.ts';
 import { extractRegisterNumberFromUser } from '../../lib/curriculumService.ts';
 import type {
   ClassLevel,
+  Lesson,
   StudentDirectoryEntry,
+  StudentProgress,
   UserProfile,
 } from '../../types/curriculum.ts';
 import { CertificateCard, type CertificateData } from '../CertificateCard.tsx';
@@ -13,6 +19,8 @@ interface AdminCertificatePanelProps {
   students: UserProfile[];
   directory: StudentDirectoryEntry[];
   classes: ClassLevel[];
+  lessons?: Lesson[];
+  allProgress?: StudentProgress[];
 }
 
 function todayReadable(): string {
@@ -27,6 +35,8 @@ export function AdminCertificatePanel({
   students,
   directory,
   classes,
+  lessons = [],
+  allProgress = [],
 }: AdminCertificatePanelProps) {
   const allClasses = useMemo(() => mergeClassesWithDefaults(classes), [classes]);
   const dirByUid = useMemo(() => {
@@ -34,6 +44,29 @@ export function AdminCertificatePanel({
     for (const d of directory) map.set(d.uid, d);
     return map;
   }, [directory]);
+
+  const progressByStudent = useMemo(() => {
+    const map = new Map<string, StudentProgress[]>();
+    for (const p of allProgress) {
+      const list = map.get(p.studentId);
+      if (list) list.push(p);
+      else map.set(p.studentId, [p]);
+    }
+    return map;
+  }, [allProgress]);
+
+  const completionByStudent = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeOverallCourseCompletion>>();
+    for (const s of students) {
+      const classId = s.classId || dirByUid.get(s.uid)?.classId;
+      const courseLessons = getCourseLessonsForClass(lessons, classId);
+      map.set(
+        s.uid,
+        computeOverallCourseCompletion(courseLessons, progressByStudent.get(s.uid) || [])
+      );
+    }
+    return map;
+  }, [students, dirByUid, lessons, progressByStudent]);
 
   const [selectedUid, setSelectedUid] = useState('');
   const [studentName, setStudentName] = useState('');
@@ -81,6 +114,9 @@ export function AdminCertificatePanel({
     issueDate: issueDate || undefined,
   };
 
+  const selectedCompletion = selectedUid ? completionByStudent.get(selectedUid) || null : null;
+  const isCertificateBlocked = Boolean(selectedUid && selectedCompletion && !selectedCompletion.isCompleted);
+
   return (
     <div className="space-y-6">
       <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4 print:hidden">
@@ -89,10 +125,10 @@ export function AdminCertificatePanel({
             <Award className="w-5 h-5 text-[#F15A29]" />
             <div>
               <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
-                Certificate Builder
+                Overall Course Certificate Builder
               </h2>
               <p className="text-xs text-slate-500">
-                Fill in the certificate name, Class A, and subject (defaults to AI Courses — clear it to print a blank line). Signatures stay blank for signing.
+                Certificates are generated only after completing the overall course (all days across AI Explorer &amp; AI Creator) — not for individual assignments.
               </p>
             </div>
           </div>
@@ -119,13 +155,40 @@ export function AdminCertificatePanel({
               <option value="">— Type manually —</option>
               {students.map((s) => {
                 const reg = extractRegisterNumberFromUser(s, dirByUid.get(s.uid));
+                const comp = completionByStudent.get(s.uid);
+                const statusTag =
+                  lessons.length > 0 && comp
+                    ? comp.isCompleted
+                      ? ' · Completed ✓'
+                      : ` · ${comp.completedDays}/${comp.totalDays} days`
+                    : '';
                 return (
                   <option key={s.uid} value={s.uid}>
                     {reg ? `${reg} — ${s.name}` : s.name}
+                    {statusTag}
                   </option>
                 );
               })}
             </select>
+            {selectedCompletion && lessons.length > 0 && (
+              <p
+                className={`mt-1.5 inline-flex items-center gap-1 text-[11px] font-semibold ${
+                  selectedCompletion.isCompleted ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {selectedCompletion.isCompleted ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Overall course completed ({selectedCompletion.completedDays}/{selectedCompletion.totalDays} days)
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    Incomplete ({selectedCompletion.completedDays}/{selectedCompletion.totalDays} days · {selectedCompletion.remainingDays} left)
+                  </>
+                )}
+              </p>
+            )}
           </div>
 
           <div>
@@ -228,7 +291,40 @@ export function AdminCertificatePanel({
         </div>
       </div>
 
-      <CertificateCard data={certData} />
+      {isCertificateBlocked && selectedCompletion ? (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+              <Lock className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="font-display text-lg font-bold text-[#0B1B4A]">
+                Certificate Not Eligible Yet
+              </h3>
+              <p className="text-sm text-slate-700 leading-relaxed">
+                <strong>{studentName || 'This student'}</strong> has completed{' '}
+                <strong>{selectedCompletion.completedDays}</strong> of{' '}
+                <strong>{selectedCompletion.totalDays}</strong> course days. Certificates can only be generated after completing the <strong>overall course</strong> — not for individual assignments.
+              </p>
+            </div>
+          </div>
+          <div className="bg-white border border-amber-200/80 rounded-xl p-4 space-y-2">
+            <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-[#0284C7] rounded-full transition-all"
+                style={{ width: `${selectedCompletion.pct}%` }}
+              />
+            </div>
+            <p className="text-xs text-slate-600">
+              {selectedCompletion.totalDays === 0
+                ? 'No published course days are available for this student yet.'
+                : `${selectedCompletion.remainingDays} course ${selectedCompletion.remainingDays === 1 ? 'day' : 'days'} remaining to unlock the overall course certificate.`}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <CertificateCard data={certData} />
+      )}
     </div>
   );
 }

@@ -2078,6 +2078,8 @@ export function AdminPortal({
           students={students}
           directory={studentDirectory}
           classes={classes}
+          lessons={lessons}
+          allProgress={allProgress}
         />
       )}
 

@@ -16,6 +16,7 @@ import {
 import { extractSyllabusFromUpload } from './server/extractors.ts';
 import {
   analyzeSyllabusWithAI,
+  checkAssignmentAnswersWithAI,
   extractGeminiErrorDetails,
   generateAssignmentWithAI,
   generateFullLessonWithAI,
@@ -409,6 +410,39 @@ app.post('/api/ai/generate-assignment', aiRateLimit, async (req, res) => {
     res.json({ result });
   } catch (err) {
     handleApiError(res, err, 'Failed to generate daily assignment.');
+  }
+});
+
+const checkAssignmentSchema = z.object({
+  className: z.string().min(1).max(60),
+  subjectName: z.string().min(1).max(100),
+  band: z.enum(['junior', 'senior']),
+  lesson: z.record(z.string(), z.unknown()),
+  items: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(24),
+        section: z.string().min(1).max(48),
+        prompt: z.string().min(1).max(800),
+        hint: z.string().max(300).optional(),
+        studentAnswer: z.string().max(2500),
+      })
+    )
+    .min(1)
+    .max(30),
+});
+
+app.post('/api/ai/check-assignment', aiRateLimit, async (req, res) => {
+  const parsed = checkAssignmentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid assignment check request.' });
+    return;
+  }
+  try {
+    const evaluation = await checkAssignmentAnswersWithAI(parsed.data);
+    res.json({ evaluation });
+  } catch (err) {
+    handleApiError(res, err, 'Failed to auto-check assignment answers.');
   }
 });
 

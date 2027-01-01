@@ -10,6 +10,10 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
+  lookupCheckForQuestion,
+  parseAutoCheckResult,
+} from '../../lib/assignmentAutoCheck.ts';
+import {
   getAssignmentBandForClass,
   getAssignmentBandLabel,
   getAssignmentBandShortLabel,
@@ -179,6 +183,7 @@ export function AssignmentSubmissionsPanel({
           lessonTitle: lesson?.title || `Lesson ${p.dayNumber || ''}`.trim() || p.lessonId,
           dayNumber: lesson?.dayNumber ?? p.dayNumber ?? 0,
           responses: fallbackEntries,
+          autoCheck: parseAutoCheckResult(p.assignmentResponses),
           updatedMs: getTimestampMs(p.updatedAt || p.completedAt),
           updatedLabel: formatSubmissionDate(p.updatedAt || p.completedAt),
         };
@@ -409,6 +414,19 @@ export function AssignmentSubmissionsPanel({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3 shrink-0">
+                    {s.autoCheck && (
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${
+                          s.autoCheck.scorePercent >= 80
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : s.autoCheck.scorePercent >= 50
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-red-50 text-red-800 border-red-200'
+                        }`}
+                      >
+                        Checked: {s.autoCheck.scorePercent}% ({s.autoCheck.correctCount}/{s.autoCheck.totalQuestions})
+                      </span>
+                    )}
                     <div className="text-right">
                       <div className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -453,20 +471,60 @@ export function AssignmentSubmissionsPanel({
                         {s.responses.map(([qId, answer]) => {
                           const cleanKey = qId.replace(/^(junior|senior)_/i, '').trim().toLowerCase();
                           const questionText = promptById.get(cleanKey);
+                          const check = lookupCheckForQuestion(s.autoCheck, qId);
                           return (
                             <div
                               key={qId}
-                              className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-1.5"
+                              className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2"
                             >
-                              <div className="text-xs font-semibold text-[#0B1B4A]">
-                                <span className="font-mono text-[#0284C7] mr-2">
-                                  {qId.replace(/^(junior|senior)_/i, '')}.
-                                </span>
-                                {questionText || 'Assignment Question'}
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="text-xs font-semibold text-[#0B1B4A]">
+                                  <span className="font-mono text-[#0284C7] mr-2">
+                                    {qId.replace(/^(junior|senior)_/i, '')}.
+                                  </span>
+                                  {questionText || 'Assignment Question'}
+                                </div>
+                                {check && (
+                                  <span
+                                    className={`px-2 py-0.5 text-[10px] font-bold rounded shrink-0 ${
+                                      check.status === 'correct'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : check.status === 'partial'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-red-100 text-red-800'
+                                    }`}
+                                  >
+                                    {check.status === 'correct'
+                                      ? 'Correct ✓'
+                                      : check.status === 'partial'
+                                        ? 'Partial'
+                                        : check.status === 'wrong'
+                                          ? 'Wrong ✗'
+                                          : 'Blank'}
+                                  </span>
+                                )}
                               </div>
-                              <div className="text-sm text-slate-800 whitespace-pre-wrap pl-4 border-l-2 border-emerald-400">
+                              <div
+                                className={`text-sm text-slate-800 whitespace-pre-wrap pl-4 border-l-2 ${
+                                  check?.status === 'wrong'
+                                    ? 'border-red-400'
+                                    : check?.status === 'partial'
+                                      ? 'border-amber-400'
+                                      : 'border-emerald-400'
+                                }`}
+                              >
                                 {answer}
                               </div>
+                              {check && (
+                                <div className="pl-4 space-y-1 text-xs">
+                                  <div className="text-slate-600">{check.feedback}</div>
+                                  {check.status !== 'correct' && check.correctAnswer && (
+                                    <div className="text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
+                                      <strong>Correct Answer:</strong> {check.correctAnswer}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}

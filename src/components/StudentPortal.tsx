@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Award,
   Bookmark,
   BookOpen,
   CalendarCheck2,
@@ -36,6 +37,12 @@ import {
   getAssignmentBandShortLabel,
   resolveAssignmentForBand,
 } from '../lib/assignmentLevels.ts';
+import {
+  computeStudentAssignmentScoreStats,
+  getAssignmentScoreBadgeClass,
+  getAssignmentScoreTextClass,
+  parseAutoCheckResult,
+} from '../lib/assignmentAutoCheck.ts';
 import { buildWhatsAppHref } from '../lib/adminUserProvisioning.ts';
 import { mergeClassesWithDefaults } from '../lib/classOptions.ts';
 import {
@@ -60,6 +67,8 @@ import {
   COURSE_TRACKS,
   classifyLessonTrack,
 } from '../lib/aiCourseRoadmap.ts';
+import { computeOverallCourseCompletion } from '../lib/courseCompletion.ts';
+import { CertificateCard, type CertificateData } from './CertificateCard.tsx';
 import {
   getLessonSessionPlan,
   getLessonTeachingStatus,
@@ -294,7 +303,20 @@ export function StudentPortal({
     }
   }, [profile.uid]);
 
+  const onRefreshProgressRef = useRef(onRefreshProgress);
+  useEffect(() => {
+    onRefreshProgressRef.current = onRefreshProgress;
+  }, [onRefreshProgress]);
+
+  const lastProgressSyncAtRef = useRef<number>(0);
   const lastSyncedNavRef = useRef<string | null>(null);
+  const triggerProgressRefresh = useCallback((force = false) => {
+    const now = Date.now();
+    if (!force && now - lastProgressSyncAtRef.current < 3000) return;
+    lastProgressSyncAtRef.current = now;
+    onRefreshProgressRef.current();
+  }, []);
+
   useEffect(() => {
     if (
       activeNav === 'attendance' ||
@@ -304,25 +326,27 @@ export function StudentPortal({
       void refreshAttendanceNow();
     }
     if (
-      (activeNav === 'curriculum' ||
+      (activeNav === 'dashboard' ||
+        activeNav === 'curriculum' ||
         activeNav === 'assignments' ||
         activeNav === 'progress') &&
       lastSyncedNavRef.current !== activeNav
     ) {
       lastSyncedNavRef.current = activeNav;
-      onRefreshProgress();
+      triggerProgressRefresh();
     }
-  }, [activeNav, refreshAttendanceNow, onRefreshProgress]);
+  }, [activeNav, refreshAttendanceNow, triggerProgressRefresh]);
 
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void refreshAttendanceNow();
+        triggerProgressRefresh();
       }
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [refreshAttendanceNow]);
+  }, [refreshAttendanceNow, triggerProgressRefresh]);
 
   const weekendWeeks = useMemo(
     () => buildWeeklyWeekendSummary(liveAttendance, { includeCurrentWeek: true }),
@@ -474,6 +498,17 @@ export function StudentPortal({
   );
 
   const orderedLessons = useMemo(() => classifiedLessons.map((x) => x.lesson), [classifiedLessons]);
+  const orderedProgressRecords = useMemo(
+    () =>
+      orderedLessons
+        .map((l) => progressMap.get(l.id))
+        .filter((p): p is StudentProgress => Boolean(p)),
+    [orderedLessons, progressMap]
+  );
+  const assignmentScoreStats = useMemo(
+    () => computeStudentAssignmentScoreStats(orderedProgressRecords),
+    [orderedProgressRecords]
+  );
 
   const explorerItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_explorer');
   const creatorItems = classifiedLessons.filter((x) => x.track.trackId === 'ai_creator');
@@ -892,6 +927,24 @@ export function StudentPortal({
                   <div className="flex items-center justify-between text-xs text-slate-500 mt-3 tabular-nums">
                     <span>{completedInSubject} / {currentLessons.length} days completed</span>
                     <span>{progressList.filter((p) => p.bookmarked).length} bookmarked</span>
+                  </div>
+                  <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-500">Assignment Score</span>
+                    {assignmentScoreStats.avgScorePercent !== null ? (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded border font-mono font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                          assignmentScoreStats.avgScorePercent
+                        )}`}
+                      >
+                        {assignmentScoreStats.avgScorePercent}% avg · {assignmentScoreStats.checkedCount} checked
+                      </span>
+                    ) : assignmentScoreStats.submittedCount > 0 ? (
+                      <span className="text-amber-700 font-medium">
+                        {assignmentScoreStats.submittedCount} submitted · Pending check
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">No scores yet</span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1578,7 +1631,22 @@ export function StudentPortal({
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-4 shrink-0 text-xs">
+                      <div className="flex items-center gap-3 shrink-0 text-xs">
+                        {(() => {
+                          const ac = parseAutoCheckResult(p?.assignmentResponses);
+                          if (ac) {
+                            return (
+                              <span
+                                className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded border font-mono text-[11px] font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                                  ac.scorePercent
+                                )}`}
+                              >
+                                Score: {ac.scorePercent}% ({ac.correctCount}/{ac.totalQuestions})
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
                         {p?.bookmarked && <Bookmark className="w-3.5 h-3.5 text-amber-500" fill="currentColor" />}
                         <span
                           className={
@@ -1818,6 +1886,19 @@ export function StudentPortal({
                                     {qInfo.shortLabel} · {qInfo.count} Qs
                                   </span>
                                 )}
+                                {(() => {
+                                  const ac = parseAutoCheckResult(p?.assignmentResponses);
+                                  if (!ac) return null;
+                                  return (
+                                    <span
+                                      className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border tabular-nums ${getAssignmentScoreBadgeClass(
+                                        ac.scorePercent
+                                      )}`}
+                                    >
+                                      Score: {ac.scorePercent}% ({ac.correctCount}/{ac.totalQuestions})
+                                    </span>
+                                  );
+                                })()}
                               </div>
                               <div className="font-medium text-[#0B1B4A]">{l.title}</div>
                               <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
@@ -1856,13 +1937,18 @@ export function StudentPortal({
                               >
                                 Quiz{qInfo.count > 0 ? ` (${qInfo.count})` : ''}
                               </button>
-                              <button
-                                onClick={() => openLesson(l.id, 'assignment')}
-                                className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                title={`Open ${studentBandShort} Assignment`}
-                              >
-                                Assignment
-                              </button>
+                              {(() => {
+                                const ac = parseAutoCheckResult(p?.assignmentResponses);
+                                return (
+                                  <button
+                                    onClick={() => openLesson(l.id, 'assignment')}
+                                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                    title={`Open ${studentBandShort} Assignment`}
+                                  >
+                                    Assignment{ac ? ` · ${ac.scorePercent}%` : ''}
+                                  </button>
+                                );
+                              })()}
                             </div>
                           </div>
                         );
@@ -1898,9 +1984,33 @@ export function StudentPortal({
                 {usingSharedCurriculum ? ` Using shared course curriculum with ${studentBandShort} questions.` : ''}
               </p>
             </div>
-            <span className="text-xs font-semibold text-emerald-700">
-              {orderedLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {orderedLessons.length} Topics Covered
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {assignmentScoreStats.avgScorePercent !== null ? (
+                <span
+                  className={`inline-flex items-center px-2.5 py-1 text-xs font-bold rounded-lg border font-mono tabular-nums ${getAssignmentScoreBadgeClass(
+                    assignmentScoreStats.avgScorePercent
+                  )}`}
+                >
+                  Avg Score: {assignmentScoreStats.avgScorePercent}% ({assignmentScoreStats.checkedCount} checked)
+                </span>
+              ) : assignmentScoreStats.submittedCount > 0 ? (
+                <span className="inline-flex items-center px-2.5 py-1 text-xs font-semibold rounded-lg border border-amber-200 bg-amber-50 text-amber-800">
+                  {assignmentScoreStats.submittedCount} Submitted · Open to Auto-Check
+                </span>
+              ) : null}
+              <span className="text-xs font-semibold text-emerald-700">
+                {orderedLessons.filter((l) => getEffectiveTeachingStatus(l) === 'completed').length} / {orderedLessons.length} Topics Covered
+              </span>
+              <button
+                type="button"
+                onClick={() => triggerProgressRefresh(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-slate-200 bg-white text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                title="Refresh latest assignment scores"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Refresh
+              </button>
+            </div>
           </div>
 
           {orderedLessons.length === 0 ? (
@@ -1912,6 +2022,11 @@ export function StudentPortal({
               const trackItems = classifiedLessons.filter((x) => x.track.trackId === track.id);
               if (trackItems.length === 0) return null;
               const isCreatorPending = track.id === 'ai_creator' && !explorerFinished;
+              const trackStats = computeStudentAssignmentScoreStats(
+                trackItems
+                  .map((x) => progressMap.get(x.lesson.id))
+                  .filter((p): p is StudentProgress => Boolean(p))
+              );
               return (
                 <div key={track.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
                   <div className="h-1 w-full" style={{ backgroundColor: track.accentHex }} />
@@ -1922,9 +2037,20 @@ export function StudentPortal({
                       </div>
                       <h2 className="font-display text-base font-bold text-[#0B1B4A]">{track.name} Assignments</h2>
                     </div>
-                    <span className="text-xs text-slate-500 tabular-nums">
-                      {trackItems.filter((x) => progressMap.get(x.lesson.id)?.assignmentSubmitted).length} / {trackItems.length} Submitted
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                      <span className="text-slate-500">
+                        {trackStats.submittedCount} / {trackItems.length} Submitted
+                      </span>
+                      {trackStats.avgScorePercent !== null && (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded border font-mono font-bold ${getAssignmentScoreBadgeClass(
+                            trackStats.avgScorePercent
+                          )}`}
+                        >
+                          Avg {trackStats.avgScorePercent}%
+                        </span>
+                      )}
+                    </div>
                   </div>
                   {isCreatorPending && (
                     <div className="px-6 py-2.5 bg-amber-50/70 border-b border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
@@ -2022,9 +2148,29 @@ export function StudentPortal({
                                 {covered ? 'Covered ✓' : 'Not Covered'}
                               </span>
                             )}
-                            <span className={`text-xs font-medium ${p?.assignmentSubmitted ? 'text-emerald-700' : 'text-amber-700'}`}>
-                              {p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}
-                            </span>
+                            {(() => {
+                              const ac = parseAutoCheckResult(p?.assignmentResponses);
+                              if (ac) {
+                                return (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-xs font-mono font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                                      ac.scorePercent
+                                    )}`}
+                                    title={`${ac.correctCount} correct, ${ac.partialCount} partial, ${ac.wrongCount} wrong out of ${ac.totalQuestions}`}
+                                  >
+                                    Score: {ac.scorePercent}% ({ac.correctCount}/{ac.totalQuestions})
+                                  </span>
+                                );
+                              }
+                              if (p?.assignmentSubmitted) {
+                                return (
+                                  <span className="text-xs font-medium text-emerald-700">
+                                    Submitted ✓ · Check pending
+                                  </span>
+                                );
+                              }
+                              return <span className="text-xs font-medium text-amber-700">Pending</span>;
+                            })()}
                             <button
                               onClick={() => openLesson(l.id, 'quiz')}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-amber-300 text-amber-900 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
@@ -2285,6 +2431,15 @@ export function StudentPortal({
             ? `${Math.round((attendedCount / liveAttendance.length) * 100)}%`
             : '—';
 
+        const overallCompletion = computeOverallCourseCompletion(orderedLessons, progressList);
+        const courseCertData: CertificateData = {
+          studentName: profile.name,
+          className: selectedClassName || 'Class A',
+          subject: 'AI Courses',
+          registerNumber: studentDirEntry?.registerNumber || undefined,
+          schoolName: studentDirEntry?.schoolName || undefined,
+        };
+
         return (
           <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2295,7 +2450,7 @@ export function StudentPortal({
                 </p>
               </div>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500 mb-1">
                   {studentOnly ? 'Days Completed' : 'Completed Lessons'}
@@ -2308,8 +2463,32 @@ export function StudentPortal({
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500 mb-1">Assignments Submitted</div>
                 <div className="font-display text-3xl font-bold text-[#65A30D] tabular-nums">
-                  {progressList.filter((p) => p.assignmentSubmitted).length}
+                  {assignmentScoreStats.submittedCount}
+                  <span className="text-sm font-medium text-slate-400"> / {orderedLessons.length}</span>
                 </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <div className="text-xs text-slate-500 mb-1">Assignment Score Avg</div>
+                <div
+                  className={`font-display text-3xl font-bold tabular-nums ${
+                    assignmentScoreStats.avgScorePercent !== null
+                      ? getAssignmentScoreTextClass(assignmentScoreStats.avgScorePercent)
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {assignmentScoreStats.avgScorePercent !== null
+                    ? `${assignmentScoreStats.avgScorePercent}%`
+                    : '—'}
+                </div>
+                {assignmentScoreStats.checkedCount > 0 ? (
+                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                    {assignmentScoreStats.checkedCount} checked · {assignmentScoreStats.totalCorrect}/{assignmentScoreStats.totalQuestions} right
+                  </div>
+                ) : assignmentScoreStats.submittedCount > 0 ? (
+                  <div className="text-[11px] text-amber-700 mt-0.5">
+                    Open assignment to auto-check
+                  </div>
+                ) : null}
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500 mb-1">Quiz Average</div>
@@ -2317,11 +2496,91 @@ export function StudentPortal({
                   {avgQuiz}
                 </div>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 col-span-2 sm:col-span-1">
                 <div className="text-xs text-slate-500 mb-1">Attendance Rate</div>
                 <div className="font-display text-3xl font-bold text-[#F15A29] tabular-nums">
                   {attendancePct}
                 </div>
+              </div>
+            </div>
+
+            {/* Overall Course Completion Certificate (Unlocked only after finishing the entire course) */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                      overallCompletion.isCompleted
+                        ? 'bg-emerald-50 text-emerald-600'
+                        : 'bg-[#EEF4FB] text-[#0B1B4A]'
+                    }`}
+                  >
+                    {overallCompletion.isCompleted ? (
+                      <Award className="w-5 h-5" />
+                    ) : (
+                      <Lock className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                      Overall Course Certificate
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Generated only after completing the entire course (AI Explorer &amp; AI Creator) — not per individual assignment.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${
+                    overallCompletion.isCompleted
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                  }`}
+                >
+                  {overallCompletion.isCompleted
+                    ? 'Course Completed · Unlocked'
+                    : `${overallCompletion.completedDays} / ${overallCompletion.totalDays} Days Done`}
+                </span>
+              </div>
+              <div className="p-6">
+                {overallCompletion.isCompleted ? (
+                  <div className="space-y-4">
+                    <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-sm text-emerald-800">
+                      Congratulations, <strong>{profile.name}</strong>! You have completed all{' '}
+                      <strong>{overallCompletion.totalDays}</strong> course days across the overall course. Your official completion certificate is ready to download below.
+                    </div>
+                    <CertificateCard data={courseCertData} />
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                      <span className="font-semibold text-[#0B1B4A]">
+                        Certificate locked until overall course completion
+                      </span>
+                      <span className="font-mono text-xs font-semibold text-[#0284C7] tabular-nums">
+                        {overallCompletion.pct}% complete
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#0284C7] rounded-full transition-all"
+                        style={{ width: `${overallCompletion.pct}%` }}
+                      />
+                    </div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      {overallCompletion.totalDays === 0 ? (
+                        'Course days are not published yet. Once your full course is published and completed, your certificate will appear here automatically.'
+                      ) : (
+                        <>
+                          You have completed <strong>{overallCompletion.completedDays}</strong> of{' '}
+                          <strong>{overallCompletion.totalDays}</strong> total course days (
+                          <strong>{overallCompletion.remainingDays}</strong> remaining). Complete all lessons across{' '}
+                          <strong>AI Explorer</strong> and <strong>AI Creator</strong> to unlock your single overall course certificate.
+                        </>
+                      )}
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2344,12 +2603,14 @@ export function StudentPortal({
                         <th className="px-6 py-3 font-medium">PPT</th>
                         <th className="px-6 py-3 font-medium">Quiz</th>
                         <th className="px-6 py-3 font-medium">Assignment</th>
+                        <th className="px-6 py-3 font-medium">Assignment Score</th>
                         <th className="px-6 py-3 font-medium">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {orderedLessons.map((l) => {
                         const p = progressMap.get(l.id);
+                        const ac = parseAutoCheckResult(p?.assignmentResponses);
                         return (
                           <tr
                             key={l.id}
@@ -2364,6 +2625,21 @@ export function StudentPortal({
                               {typeof p?.score === 'number' ? `${p.score}%` : '—'}
                             </td>
                             <td className="px-6 py-3 text-xs">{p?.assignmentSubmitted ? 'Submitted ✓' : 'Pending'}</td>
+                            <td className="px-6 py-3 text-xs whitespace-nowrap">
+                              {ac ? (
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded border font-mono font-bold tabular-nums ${getAssignmentScoreBadgeClass(
+                                    ac.scorePercent
+                                  )}`}
+                                >
+                                  {ac.scorePercent}% ({ac.correctCount}/{ac.totalQuestions})
+                                </span>
+                              ) : p?.assignmentSubmitted ? (
+                                <span className="text-amber-700 font-medium">Check pending</span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
                             <td className="px-6 py-3 text-xs font-medium text-slate-700 capitalize">
                               {(() => {
                                 if (!p) return 'not started';

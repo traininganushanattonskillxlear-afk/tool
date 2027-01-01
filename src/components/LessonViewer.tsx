@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Bookmark,
@@ -24,13 +25,16 @@ import {
   ListChecks,
   Loader2,
   Presentation,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Upload,
   Video,
+  XCircle,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  apiCheckAssignment,
   apiGenerateAssignment,
   apiGenerateLesson,
   apiGeneratePpt,
@@ -45,6 +49,15 @@ import {
   downloadTheoryPdf,
   downloadWeeklyWorksheetPdf,
 } from '../lib/apiClient.ts';
+import {
+  AUTO_CHECK_META_KEY,
+  collectAssignmentCheckItems,
+  computeResponseSignature,
+  hasAnyWrittenAnswer,
+  lookupCheckForQuestion,
+  parseAutoCheckResult,
+  serializeAutoCheckResult,
+} from '../lib/assignmentAutoCheck.ts';
 import {
   buildTwoLevelAssignmentPayload,
   countOverlappingPrompts,
@@ -94,7 +107,9 @@ import {
 import type {
   AnswerKey,
   Assignment,
+  AssignmentAutoCheckResult,
   AssignmentBand,
+  AssignmentTier,
   Lesson,
   LessonVersion,
   PptContent,
@@ -204,6 +219,10 @@ export function LessonViewer({
   const [responses, setResponses] = useState<Record<string, string>>(
     progress?.assignmentResponses || {}
   );
+  const [autoChecking, setAutoChecking] = useState(false);
+  const [autoCheckError, setAutoCheckError] = useState<string | null>(null);
+  const [autoCheckOverride, setAutoCheckOverride] = useState<AssignmentAutoCheckResult | null>(null);
+  const autoCheckedSignaturesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setResponses(progress?.assignmentResponses || {});
@@ -217,6 +236,8 @@ export function LessonViewer({
     setQuizAnswers({});
     setQuizSubmitted(false);
     setTeachingStatusOverride(null);
+    setAutoCheckOverride(null);
+    setAutoCheckError(null);
     const nextBand = getAssignmentBandForClass(studentStdLabel || classNameLabel);
     setAssignmentBandTab(nextBand);
     setQuizLevelTab(nextBand === 'senior' ? 'advanced' : 'basic');
@@ -325,6 +346,156 @@ export function LessonViewer({
       setSaving(false);
     }
   };
+
+  const runAssignmentAutoCheck = async (params: {
+    band: AssignmentBand;
+    tier: AssignmentTier;
+    sourceResponses: Record<string, string>;
+    markSubmitted?: boolean;
+  }) => {
+    const { band, tier, sourceResponses, markSubmitted = false } = params;
+    const items = collectAssignmentCheckItems(tier, sourceResponses, band, isRestrictedStudent);
+    if (items.length === 0) return;
+
+    const signature = computeResponseSignature(band, items);
+    setAutoChecking(true);
+    setAutoCheckError(null);
+
+    try {
+      const { evaluation } = await apiCheckAssignment({
+        className: studentStdLabel || classNameLabel,
+        subjectName: subjectNameLabel,
+        band,
+        lesson: {
+          title: lesson.title,
+          subtopic: lesson.subtopic,
+          definition: lesson.definition,
+          simplerExplanation: lesson.simplerExplanation,
+          detailedExplanation: lesson.detailedExplanation,
+          takeaways: lesson.takeaways,
+        },
+        items,
+      });
+
+      const finalResult: AssignmentAutoCheckResult = {
+        ...evaluation,
+        signature,
+      };
+      const serialized = serializeAutoCheckResult(finalResult);
+      const nextResponses: Record<string, string> = {
+        ...sourceResponses,
+        _std: band,
+        [AUTO_CHECK_META_KEY]: serialized,
+      };
+
+      setAutoCheckOverride(finalResult);
+      setResponses(nextResponses);
+      autoCheckedSignaturesRef.current.add(`${lesson.id}_${signature}`);
+
+      await upsertStudentProgress({
+        studentId,
+        lesson,
+        existing: progress,
+        patch: {
+          assignmentSubmitted: markSubmitted || Boolean(progress?.assignmentSubmitted),
+          assignmentResponses: nextResponses,
+        },
+      });
+      onProgressUpdated();
+    } catch (err) {
+      setAutoCheckError(
+        err instanceof Error
+          ? err.message
+          : 'Could not auto-check answers right now. Click Re-check Answers to retry.'
+      );
+    } finally {
+      setAutoChecking(false);
+    }
+  };
+
+  const handleSubmitAndCheckAssignment = async (
+    band: AssignmentBand,
+    tier: AssignmentTier
+  ) => {
+    const cleanResponses: Record<string, string> = {
+      ...responses,
+      _std: band,
+    };
+    setSaving(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      await upsertStudentProgress({
+        studentId,
+        lesson,
+        existing: progress,
+        patch: {
+          assignmentSubmitted: true,
+          assignmentResponses: cleanResponses,
+        },
+      });
+      setNotice('Assignment saved! Checking your answers automatically...');
+      onProgressUpdated();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save assignment submission.');
+      setSaving(false);
+      return;
+    }
+    setSaving(false);
+
+    await runAssignmentAutoCheck({
+      band,
+      tier,
+      sourceResponses: cleanResponses,
+      markSubmitted: true,
+    });
+  };
+
+  // Automatically check previously submitted assignments that haven't been graded yet
+  // (or whose answers changed since the last check) so feedback appears dynamically.
+  useEffect(() => {
+    if (loadingAssets || !assignment || !progress?.assignmentSubmitted || autoChecking) return;
+    const savedResponses = progress.assignmentResponses || {};
+    const targetBand: AssignmentBand = isRestrictedStudent
+      ? studentLockedBand
+      : assignmentBandTab;
+    const resolvedTier = resolveAssignmentForBand(assignment, null, targetBand).assignment;
+    const items = collectAssignmentCheckItems(
+      resolvedTier,
+      savedResponses,
+      targetBand,
+      isRestrictedStudent
+    );
+    if (!hasAnyWrittenAnswer(items)) return;
+
+    const signature = computeResponseSignature(targetBand, items);
+    const guardKey = `${lesson.id}_${signature}`;
+    if (autoCheckedSignaturesRef.current.has(guardKey)) return;
+
+    const savedCheck = parseAutoCheckResult(savedResponses);
+    if (savedCheck && savedCheck.signature === signature && savedCheck.results.length > 0) {
+      autoCheckedSignaturesRef.current.add(guardKey);
+      return;
+    }
+
+    autoCheckedSignaturesRef.current.add(guardKey);
+    void runAssignmentAutoCheck({
+      band: targetBand,
+      tier: resolvedTier,
+      sourceResponses: savedResponses,
+      markSubmitted: true,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    loadingAssets,
+    assignment,
+    lesson.id,
+    progress?.assignmentSubmitted,
+    progress?.assignmentResponses,
+    studentLockedBand,
+    assignmentBandTab,
+    isRestrictedStudent,
+  ]);
 
   const scrollToSection = (sectionId: string) => {
     const el = document.getElementById(sectionId);
@@ -2852,6 +3023,74 @@ export function LessonViewer({
               }
             }
             const showQaInline = canStaffAct && (assignmentViewMode === 'qa' || showAnswerKey);
+            const savedAutoCheck = parseAutoCheckResult(progress?.assignmentResponses);
+            const displayedAutoCheck =
+              autoCheckOverride?.band === activeBand
+                ? autoCheckOverride
+                : savedAutoCheck?.band === activeBand
+                  ? savedAutoCheck
+                  : !isRestrictedStudent
+                    ? null
+                    : autoCheckOverride || savedAutoCheck;
+
+            const renderQuestionFeedback = (qId: string) => {
+              const check = lookupCheckForQuestion(displayedAutoCheck, qId);
+              if (!check) return null;
+              if (check.status === 'correct') {
+                return (
+                  <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      Correct ✓
+                    </div>
+                    <p className="text-xs text-emerald-900 leading-relaxed">{check.feedback}</p>
+                  </div>
+                );
+              }
+              if (check.status === 'partial') {
+                return (
+                  <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-amber-800">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      Partially Correct — Review Below
+                    </div>
+                    <p className="text-xs text-amber-900 leading-relaxed">{check.feedback}</p>
+                    <div className="rounded-md bg-white border border-amber-200 px-3 py-2 text-xs text-slate-800">
+                      <span className="font-bold text-emerald-800">Correct Answer: </span>
+                      {check.correctAnswer}
+                    </div>
+                  </div>
+                );
+              }
+              if (check.status === 'wrong') {
+                return (
+                  <div className="mt-2 rounded-lg border border-red-200 bg-red-50/80 px-3.5 py-2.5 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-red-800">
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                      Wrong ✗ — See Correct Answer
+                    </div>
+                    <p className="text-xs text-red-900 leading-relaxed">{check.feedback}</p>
+                    <div className="rounded-md bg-white border border-emerald-200 px-3 py-2 text-xs text-slate-800">
+                      <span className="font-bold text-emerald-800">Correct Answer: </span>
+                      {check.correctAnswer}
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                    Not Answered
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">{check.feedback}</p>
+                  <div className="rounded-md bg-white border border-emerald-200 px-3 py-2 text-xs text-slate-800">
+                    <span className="font-bold text-emerald-800">Correct Answer: </span>
+                    {check.correctAnswer}
+                  </div>
+                </div>
+              );
+            };
 
             return (
               <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
@@ -3066,7 +3305,96 @@ export function LessonViewer({
                   </div>
                 )}
 
-                {/* Separated Mode 1: Questions Only (always used for students) */}
+                {/* Auto-Check Result Banner */}
+                {!missingDistinctSeniorView && !showQaInline && (autoChecking || autoCheckError || displayedAutoCheck) && (
+                  <div
+                    className={`rounded-xl border p-4 sm:p-5 space-y-3 ${
+                      autoChecking
+                        ? 'bg-sky-50/70 border-sky-200'
+                        : autoCheckError
+                          ? 'bg-red-50/70 border-red-200'
+                          : (displayedAutoCheck?.scorePercent ?? 0) >= 80
+                            ? 'bg-emerald-50/80 border-emerald-200'
+                            : (displayedAutoCheck?.scorePercent ?? 0) >= 50
+                              ? 'bg-amber-50/80 border-amber-200'
+                              : 'bg-red-50/60 border-red-200'
+                    }`}
+                  >
+                    {autoChecking ? (
+                      <div className="flex items-center gap-3 text-sm font-medium text-[#0B1B4A]">
+                        <Loader2 className="w-4 h-4 animate-spin text-[#0284C7] shrink-0" />
+                        <span>Auto-checking your submitted answers and preparing feedback...</span>
+                      </div>
+                    ) : autoCheckError ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs text-red-800">{autoCheckError}</p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAssignmentAutoCheck({
+                              band: activeBand,
+                              tier: activeAssignment,
+                              sourceResponses: responses,
+                              markSubmitted: Boolean(progress?.assignmentSubmitted),
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-red-300 text-red-800 rounded-lg hover:bg-red-50 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Retry Auto-Check
+                        </button>
+                      </div>
+                    ) : displayedAutoCheck ? (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-display text-base font-bold text-[#0B1B4A]">
+                              Auto-Check Score: {displayedAutoCheck.scorePercent}%
+                            </span>
+                            <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-emerald-100 text-emerald-800">
+                              ✓ {displayedAutoCheck.correctCount} Correct
+                            </span>
+                            {displayedAutoCheck.partialCount > 0 && (
+                              <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-amber-100 text-amber-800">
+                                ~ {displayedAutoCheck.partialCount} Partial
+                              </span>
+                            )}
+                            {displayedAutoCheck.wrongCount > 0 && (
+                              <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-red-100 text-red-800">
+                                ✗ {displayedAutoCheck.wrongCount} Wrong
+                              </span>
+                            )}
+                            {displayedAutoCheck.unansweredCount > 0 && (
+                              <span className="px-2 py-0.5 text-[11px] font-bold rounded bg-slate-200 text-slate-700">
+                                {displayedAutoCheck.unansweredCount} Blank
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void runAssignmentAutoCheck({
+                                band: activeBand,
+                                tier: activeAssignment,
+                                sourceResponses: responses,
+                                markSubmitted: Boolean(progress?.assignmentSubmitted),
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 text-[#0B1B4A] rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Re-check Answers
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          {displayedAutoCheck.overallFeedback}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* Separated Mode 1: Questions Only (always used for students, with dynamic auto-check feedback after submit) */}
                 {!missingDistinctSeniorView && !showQaInline && (
                   <div className="space-y-8">
                     {(
@@ -3100,6 +3428,7 @@ export function LessonViewer({
                               placeholder="Write your answer here..."
                               className="w-full px-3.5 py-2.5 text-sm bg-[#F8FAFC] border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30 focus:border-[#0284C7]"
                             />
+                            {renderQuestionFeedback(q.id)}
                           </div>
                         ))}
                       </section>
@@ -3133,6 +3462,7 @@ export function LessonViewer({
                         placeholder="Share what you discovered or built..."
                         className="w-full mt-2 px-3.5 py-2.5 text-sm bg-white border border-sky-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0284C7]/30"
                       />
+                      {renderQuestionFeedback('C1')}
                     </section>
                   </div>
                 )}
@@ -3232,22 +3562,23 @@ export function LessonViewer({
 
                 <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
                   <p className="text-xs text-slate-500">
-                    Your written answers save directly to your cloud account so you can edit from any device.
+                    Answers save to your cloud account and are automatically checked — showing right/wrong feedback and the correct answer for any mistake.
                   </p>
                   <button
                     onClick={() =>
-                      void markProgress(
-                        {
-                          assignmentSubmitted: true,
-                          assignmentResponses: { ...responses, _std: activeBand },
-                        },
-                        'Assignment saved and submitted!'
-                      )
+                      void handleSubmitAndCheckAssignment(activeBand, activeAssignment)
                     }
-                    disabled={saving}
-                    className="px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] transition-colors cursor-pointer disabled:opacity-60"
+                    disabled={saving || autoChecking}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0B1B4A] text-white text-sm font-medium rounded-lg hover:bg-[#132866] transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    {saving ? 'Saving...' : progress?.assignmentSubmitted ? 'Update Submission' : 'Submit Assignment'}
+                    {(saving || autoChecking) && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {saving
+                      ? 'Saving...'
+                      : autoChecking
+                        ? 'Checking Answers...'
+                        : progress?.assignmentSubmitted
+                          ? 'Update & Re-check'
+                          : 'Submit & Auto-Check'}
                   </button>
                 </div>
               </div>

@@ -231,6 +231,41 @@ export async function apiRunQualityCheck(params: {
   return postJson<{ report: QualityReport }>('/api/ai/quality-check', params);
 }
 
+export async function apiCheckAssignment(params: {
+  className: string;
+  subjectName: string;
+  band: 'junior' | 'senior';
+  lesson: Partial<Lesson>;
+  items: Array<{
+    id: string;
+    section: string;
+    prompt: string;
+    hint?: string;
+    studentAnswer: string;
+  }>;
+}) {
+  return postJson<{
+    evaluation: {
+      band: 'junior' | 'senior';
+      checkedAt: string;
+      totalQuestions: number;
+      correctCount: number;
+      partialCount: number;
+      wrongCount: number;
+      unansweredCount: number;
+      scorePercent: number;
+      overallFeedback: string;
+      results: Array<{
+        id: string;
+        section: string;
+        status: 'correct' | 'partial' | 'wrong' | 'unanswered';
+        feedback: string;
+        correctAnswer: string;
+      }>;
+    };
+  }>('/api/ai/check-assignment', params);
+}
+
 export async function downloadTheoryPdf(lesson: Lesson, className: string, subjectName: string) {
   return clientDownloadTheoryPdf(lesson, className, subjectName);
 }

@@ -1440,3 +1440,208 @@ export async function synthesizeSpeechWithAI(params: {
   };
 }
 
+export interface AutoCheckItemInput {
+  id: string;
+  section: string;
+  prompt: string;
+  hint?: string;
+  studentAnswer: string;
+}
+
+export interface AutoCheckQuestionOutput {
+  id: string;
+  section: string;
+  status: 'correct' | 'partial' | 'wrong' | 'unanswered';
+  feedback: string;
+  correctAnswer: string;
+}
+
+export interface AutoCheckResultOutput {
+  band: 'junior' | 'senior';
+  checkedAt: string;
+  totalQuestions: number;
+  correctCount: number;
+  partialCount: number;
+  wrongCount: number;
+  unansweredCount: number;
+  scorePercent: number;
+  overallFeedback: string;
+  results: AutoCheckQuestionOutput[];
+}
+
+export async function checkAssignmentAnswersWithAI(params: {
+  className: string;
+  subjectName: string;
+  band: 'junior' | 'senior';
+  lesson: Record<string, unknown>;
+  items: AutoCheckItemInput[];
+}): Promise<AutoCheckResultOutput> {
+  const { className, subjectName, band, lesson, items } = params;
+  const bandLabel = band === 'senior' ? 'Std 7–10 (Senior)' : 'Std 4–6 (Junior)';
+  const safeItems = items.slice(0, 30).map((it) => ({
+    id: String(it.id || '').trim().slice(0, 24),
+    section: String(it.section || '').trim().slice(0, 48),
+    prompt: String(it.prompt || '').trim().slice(0, 800),
+    hint: it.hint ? String(it.hint).trim().slice(0, 300) : '',
+    studentAnswer: String(it.studentAnswer || '').trim().slice(0, 2000),
+  }));
+
+  const lessonSummary = [
+    `Title: ${String(lesson.title || '')}`,
+    lesson.subtopic ? `Sub-topic: ${String(lesson.subtopic)}` : '',
+    lesson.definition ? `Definition: ${String(lesson.definition).slice(0, 900)}` : '',
+    lesson.simplerExplanation ? `Explanation: ${String(lesson.simplerExplanation).slice(0, 1000)}` : '',
+    lesson.detailedExplanation ? `Key Notes: ${String(lesson.detailedExplanation).slice(0, 1600)}` : '',
+    Array.isArray(lesson.takeaways) && lesson.takeaways.length
+      ? `Key Takeaways: ${lesson.takeaways.slice(0, 8).map(String).join(' | ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const prompt = `You are a friendly, accurate school teacher grading a student's submitted assignment for ${className} (${bandLabel}) in ${subjectName}.
+
+Use the lesson notes below as the ground truth:
+${lessonSummary}
+
+Evaluate EVERY question below carefully and fairly:
+- Accept correct meaning written in the student's own age-appropriate words (do not penalize minor spelling/grammar mistakes if the concept is right).
+- Mark "correct" when the answer accurately answers the question.
+- Mark "partial" when the answer has part of the right idea but misses an important detail or example.
+- Mark "wrong" when the answer is incorrect, off-topic, or shows a misconception.
+- Mark "unanswered" when studentAnswer is empty or blank.
+- For EVERY question, provide "correctAnswer" with a clear, concise model answer appropriate for ${bandLabel} students (so if the student was wrong, partial, or unanswered, they immediately learn the exact right answer).
+- Provide short, encouraging, specific "feedback" (1-2 sentences) explaining why the student's answer is right or what they missed.
+- For Creative Activity (C1), judge effort and relevance to the task kindly and provide a clear sample/expected answer.
+
+Questions & Student Answers:
+${JSON.stringify(safeItems, null, 2)}
+
+Return ONLY valid JSON matching the requested schema.`;
+
+  const interaction = await getGeminiClient().interactions.create({
+    model: 'gemini-helium',
+    input: prompt,
+    system_instruction:
+      'You are an encouraging, fair school evaluator. Always return accurate, age-appropriate feedback and clear model answers for every question.',
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          overallFeedback: {
+            type: 'string',
+            description: 'A warm 1-2 sentence overall summary for the student highlighting strengths and next focus.',
+          },
+          results: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                status: {
+                  type: 'string',
+                  enum: ['correct', 'partial', 'wrong', 'unanswered'],
+                },
+                feedback: { type: 'string' },
+                correctAnswer: { type: 'string' },
+              },
+              required: ['id', 'status', 'feedback', 'correctAnswer'],
+            },
+          },
+        },
+        required: ['overallFeedback', 'results'],
+      },
+    },
+  });
+
+  const parsed = parseJsonResponse<{
+    overallFeedback?: string;
+    results?: Array<{
+      id?: string;
+      status?: string;
+      feedback?: string;
+      correctAnswer?: string;
+    }>;
+  }>(extractTextFromInteraction(interaction));
+
+  const aiMap = new Map<string, { status: string; feedback: string; correctAnswer: string }>();
+  for (const row of parsed.results || []) {
+    const key = String(row?.id || '').trim().toLowerCase();
+    if (key) {
+      aiMap.set(key, {
+        status: String(row?.status || '').toLowerCase(),
+        feedback: String(row?.feedback || '').trim(),
+        correctAnswer: String(row?.correctAnswer || '').trim(),
+      });
+    }
+  }
+
+  let correctCount = 0;
+  let partialCount = 0;
+  let wrongCount = 0;
+  let unansweredCount = 0;
+
+  const finalResults: AutoCheckQuestionOutput[] = safeItems.map((it) => {
+    const match = aiMap.get(it.id.toLowerCase());
+    if (!it.studentAnswer) {
+      unansweredCount += 1;
+      return {
+        id: it.id,
+        section: it.section,
+        status: 'unanswered',
+        feedback: match?.feedback || 'No answer was written yet. Review the correct answer below and try again!',
+        correctAnswer: match?.correctAnswer || 'Please review the lesson notes and write your answer.',
+      };
+    }
+
+    const rawStatus = match?.status || 'partial';
+    const status: AutoCheckQuestionOutput['status'] =
+      rawStatus === 'correct'
+        ? 'correct'
+        : rawStatus === 'wrong'
+          ? 'wrong'
+          : 'partial';
+
+    if (status === 'correct') correctCount += 1;
+    else if (status === 'partial') partialCount += 1;
+    else wrongCount += 1;
+
+    return {
+      id: it.id,
+      section: it.section,
+      status,
+      feedback:
+        match?.feedback ||
+        (status === 'correct'
+          ? 'Great job! Your answer is correct.'
+          : 'Check the correct answer below to improve your response.'),
+      correctAnswer: match?.correctAnswer || 'Please review the lesson notes for the model answer.',
+    };
+  });
+
+  const totalQuestions = finalResults.length;
+  const scorePercent =
+    totalQuestions > 0
+      ? Math.round(((correctCount + partialCount * 0.5) / totalQuestions) * 100)
+      : 0;
+
+  return {
+    band,
+    checkedAt: new Date().toISOString(),
+    totalQuestions,
+    correctCount,
+    partialCount,
+    wrongCount,
+    unansweredCount,
+    scorePercent,
+    overallFeedback:
+      String(parsed.overallFeedback || '').trim() ||
+      `You got ${correctCount} out of ${totalQuestions} correct (${scorePercent}%). Review any highlighted answers below!`,
+    results: finalResults,
+  };
+}
+
+
