@@ -44,6 +44,8 @@ import {
   fetchSubjects,
   fetchSyllabi,
   fetchTopics,
+  subscribeAllAttendance,
+  subscribeStudentAttendance,
 } from './lib/curriculumService.ts';
 import type {
   AttendanceRecord,
@@ -290,6 +292,22 @@ function WorkspaceApp() {
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [authReady, firebaseUser, profile, loadWorkspaceData]);
+
+  // Real-time attendance sync so updates from Admin Panel reflect automatically in Student View & Student Portal
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) return;
+    if (isStaff) {
+      return subscribeAllAttendance((records, synced) => {
+        setAllAttendance(records);
+        setAttendanceSynced(synced);
+        setMyAttendance(records.filter((r) => r.studentId === firebaseUser.uid));
+      });
+    }
+    return subscribeStudentAttendance(firebaseUser.uid, (records, synced) => {
+      setMyAttendance(records);
+      setAttendanceSynced(synced);
+    });
+  }, [authReady, firebaseUser, profile, isStaff]);
 
   if (!authReady) {
     return (
@@ -627,6 +645,9 @@ function WorkspaceApp() {
               lessons={lessons}
               progressList={myProgress}
               attendanceRecords={myAttendance}
+              previewStudents={isStaff ? users.filter((u) => u.role === 'student') : undefined}
+              previewDirectory={isStaff ? studentDirectory : undefined}
+              allAttendanceRecords={isStaff ? allAttendance : undefined}
               searchQuery={searchQuery}
               isStaff={isStaff}
               studentOnly={true}

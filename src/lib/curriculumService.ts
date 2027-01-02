@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -1593,18 +1594,41 @@ function writeLocalAttendance(items: AttendanceRecord[]) {
   }
 }
 
+function mergeAttendanceLists(
+  local: AttendanceRecord[],
+  remote: AttendanceRecord[]
+): AttendanceRecord[] {
+  const merged = new Map<string, AttendanceRecord>();
+  for (const r of local) merged.set(r.id, r);
+  for (const r of remote) merged.set(r.id, r);
+  return Array.from(merged.values()).sort((a, b) => b.date.localeCompare(a.date));
+}
+
+function docToAttendanceRecord(id: string, data: Record<string, unknown>): AttendanceRecord {
+  const rawUpdatedAt = data.updatedAt as { toDate?: () => Date } | string | undefined;
+  const updatedAt =
+    typeof rawUpdatedAt === 'string'
+      ? rawUpdatedAt
+      : rawUpdatedAt && typeof rawUpdatedAt.toDate === 'function'
+        ? rawUpdatedAt.toDate().toISOString()
+        : undefined;
+  return {
+    ...(data as Omit<AttendanceRecord, 'id' | 'updatedAt'>),
+    id,
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
 export async function fetchAllAttendance(): Promise<{ records: AttendanceRecord[]; synced: boolean }> {
   const local = readLocalAttendance();
   try {
     const snap = await getDocs(query(collection(db, 'attendance'), limit(1000)));
-    const remote = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }));
-    const merged = new Map<string, AttendanceRecord>();
-    for (const r of local) merged.set(r.id, r);
-    for (const r of remote) merged.set(r.id, r);
-    return {
-      records: Array.from(merged.values()).sort((a, b) => b.date.localeCompare(a.date)),
-      synced: true,
-    };
+    const remote = snap.docs.map((d) =>
+      docToAttendanceRecord(d.id, d.data() as Record<string, unknown>)
+    );
+    const records = mergeAttendanceLists(local, remote);
+    writeLocalAttendance(records);
+    return { records, synced: true };
   } catch {
     return {
       records: local.sort((a, b) => b.date.localeCompare(a.date)),
@@ -1621,20 +1645,75 @@ export async function fetchStudentAttendance(
     const snap = await getDocs(
       query(collection(db, 'attendance'), where('studentId', '==', studentId), limit(300))
     );
-    const remote = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AttendanceRecord, 'id'>) }));
-    const merged = new Map<string, AttendanceRecord>();
-    for (const r of local) merged.set(r.id, r);
-    for (const r of remote) merged.set(r.id, r);
-    return {
-      records: Array.from(merged.values()).sort((a, b) => b.date.localeCompare(a.date)),
-      synced: true,
-    };
+    const remote = snap.docs.map((d) =>
+      docToAttendanceRecord(d.id, d.data() as Record<string, unknown>)
+    );
+    const records = mergeAttendanceLists(local, remote);
+    // Keep other students' cached entries intact while updating this student's entries
+    const others = readLocalAttendance().filter((r) => r.studentId !== studentId);
+    writeLocalAttendance([...others, ...records]);
+    return { records, synced: true };
   } catch {
     return {
       records: local.sort((a, b) => b.date.localeCompare(a.date)),
       synced: false,
     };
   }
+}
+
+export function subscribeAllAttendance(
+  onUpdate: (records: AttendanceRecord[], synced: boolean) => void
+): () => void {
+  const q = query(collection(db, 'attendance'), limit(1000));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const remote = snap.docs.map((d) =>
+        docToAttendanceRecord(d.id, d.data() as Record<string, unknown>)
+      );
+      const local = readLocalAttendance();
+      const records = mergeAttendanceLists(local, remote);
+      writeLocalAttendance(records);
+      onUpdate(records, true);
+    },
+    (err) => {
+      console.warn('Real-time all-attendance listener error:', err);
+      const local = readLocalAttendance().sort((a, b) => b.date.localeCompare(a.date));
+      onUpdate(local, false);
+    }
+  );
+}
+
+export function subscribeStudentAttendance(
+  studentId: string,
+  onUpdate: (records: AttendanceRecord[], synced: boolean) => void
+): () => void {
+  const q = query(
+    collection(db, 'attendance'),
+    where('studentId', '==', studentId),
+    limit(300)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const remote = snap.docs.map((d) =>
+        docToAttendanceRecord(d.id, d.data() as Record<string, unknown>)
+      );
+      const allLocal = readLocalAttendance();
+      const localMine = allLocal.filter((r) => r.studentId === studentId);
+      const records = mergeAttendanceLists(localMine, remote);
+      const others = allLocal.filter((r) => r.studentId !== studentId);
+      writeLocalAttendance([...others, ...records]);
+      onUpdate(records, true);
+    },
+    (err) => {
+      console.warn('Real-time student-attendance listener error:', err);
+      const localMine = readLocalAttendance()
+        .filter((r) => r.studentId === studentId)
+        .sort((a, b) => b.date.localeCompare(a.date));
+      onUpdate(localMine, false);
+    }
+  );
 }
 
 export async function saveAttendanceBatch(params: {
@@ -1649,7 +1728,7 @@ export async function saveAttendanceBatch(params: {
     note?: string;
   }>;
   actor: { uid: string; name: string };
-}): Promise<{ synced: boolean; savedCount: number }> {
+}): Promise<{ synced: boolean; savedCount: number; error?: string }> {
   const existingLocal = readLocalAttendance();
   const localMap = new Map<string, AttendanceRecord>();
   for (const r of existingLocal) localMap.set(r.id, r);
@@ -1659,7 +1738,7 @@ export async function saveAttendanceBatch(params: {
     const rec: AttendanceRecord = {
       id,
       studentId: sanitizeDocId(entry.studentId),
-      studentName: clampStr(entry.studentName, 120),
+      studentName: clampStr(entry.studentName || 'Student', 120),
       classId: sanitizeDocId(entry.classId, 64),
       ...(entry.subjectId ? { subjectId: sanitizeDocId(entry.subjectId, 128) } : {}),
       ...(entry.lessonId ? { lessonId: sanitizeDocId(entry.lessonId, 128) } : {}),
@@ -1667,7 +1746,7 @@ export async function saveAttendanceBatch(params: {
       status: entry.status,
       ...(entry.note !== undefined ? { note: clampStr(entry.note, 200) } : {}),
       markedBy: sanitizeDocId(params.actor.uid),
-      markedByName: clampStr(params.actor.name, 120),
+      markedByName: clampStr(params.actor.name || 'Staff', 120),
       updatedAt: new Date().toISOString(),
     };
     localMap.set(id, rec);
@@ -1677,28 +1756,36 @@ export async function saveAttendanceBatch(params: {
   writeLocalAttendance(Array.from(localMap.values()));
 
   try {
-    const batch = writeBatch(db);
-    for (const rec of docsToWrite) {
-      const ref = doc(db, 'attendance', rec.id);
-      const payload: Record<string, unknown> = {
-        studentId: rec.studentId,
-        studentName: rec.studentName,
-        classId: rec.classId,
-        date: rec.date,
-        status: rec.status,
-        markedBy: rec.markedBy,
-        markedByName: rec.markedByName,
-        updatedAt: serverTimestamp(),
-      };
-      if (rec.subjectId) payload.subjectId = rec.subjectId;
-      if (rec.lessonId) payload.lessonId = rec.lessonId;
-      if (rec.note !== undefined) payload.note = rec.note;
-      batch.set(ref, payload);
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < docsToWrite.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      for (const rec of docsToWrite.slice(i, i + CHUNK_SIZE)) {
+        const ref = doc(db, 'attendance', rec.id);
+        const payload: Record<string, unknown> = {
+          studentId: rec.studentId,
+          studentName: rec.studentName,
+          classId: rec.classId,
+          date: rec.date,
+          status: rec.status,
+          markedBy: rec.markedBy,
+          markedByName: rec.markedByName,
+          updatedAt: serverTimestamp(),
+        };
+        if (rec.subjectId) payload.subjectId = rec.subjectId;
+        if (rec.lessonId) payload.lessonId = rec.lessonId;
+        if (rec.note !== undefined) payload.note = rec.note;
+        batch.set(ref, payload);
+      }
+      await batch.commit();
     }
-    await batch.commit();
     return { synced: true, savedCount: docsToWrite.length };
-  } catch {
-    return { synced: false, savedCount: docsToWrite.length };
+  } catch (err) {
+    console.warn('Attendance Firestore sync failed:', err);
+    return {
+      synced: false,
+      savedCount: docsToWrite.length,
+      error: err instanceof Error ? err.message : 'Could not sync attendance to Firestore.',
+    };
   }
 }
 

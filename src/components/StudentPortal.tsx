@@ -132,6 +132,12 @@ interface StudentPortalProps {
   lessons: Lesson[];
   progressList: StudentProgress[];
   attendanceRecords?: AttendanceRecord[];
+  /** Staff-only: student accounts list so Student View can preview a particular student's live attendance. */
+  previewStudents?: UserProfile[];
+  /** Staff-only: directory entries for previewed students. */
+  previewDirectory?: StudentDirectoryEntry[];
+  /** Staff-only: live attendance records across all students from Admin Panel. */
+  allAttendanceRecords?: AttendanceRecord[];
   searchQuery: string;
   isStaff: boolean;
   /** When true (default), students only see PPT, Quiz, and Assignments (hiding Theory, Practical, Video, Theory PDF, Complete ZIP, and Answer Keys). */
@@ -152,6 +158,9 @@ export function StudentPortal({
   lessons,
   progressList,
   attendanceRecords = [],
+  previewStudents = [],
+  previewDirectory = [],
+  allAttendanceRecords,
   searchQuery,
   isStaff,
   studentOnly = true,
@@ -294,15 +303,72 @@ export function StudentPortal({
     }
   };
 
+  // Staff-only Student View: let staff pick a particular student to see their live attendance
+  const sortedPreviewStudents = useMemo(() => {
+    if (!isStaff || previewStudents.length === 0) return [];
+    const dirMap = new Map<string, StudentDirectoryEntry>();
+    for (const d of previewDirectory) dirMap.set(d.uid, d);
+    return [...previewStudents].sort((a, b) => {
+      const ra = dirMap.get(a.uid)?.registerNumber || '';
+      const rb = dirMap.get(b.uid)?.registerNumber || '';
+      if (ra && rb) return ra.localeCompare(rb, undefined, { numeric: true });
+      if (ra) return -1;
+      if (rb) return 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [isStaff, previewStudents, previewDirectory]);
+
+  const [previewStudentUid, setPreviewStudentUid] = useState<string>('');
   useEffect(() => {
-    setLiveAttendance(attendanceRecords);
-  }, [attendanceRecords]);
+    if (!isStaff || sortedPreviewStudents.length === 0) return;
+    if (!previewStudentUid || !sortedPreviewStudents.some((s) => s.uid === previewStudentUid)) {
+      setPreviewStudentUid(sortedPreviewStudents[0].uid);
+    }
+  }, [isStaff, sortedPreviewStudents, previewStudentUid]);
+
+  const activeAttendanceStudent = useMemo(() => {
+    if (isStaff && previewStudentUid) {
+      const found = sortedPreviewStudents.find((s) => s.uid === previewStudentUid);
+      if (found) return found;
+    }
+    return profile;
+  }, [isStaff, previewStudentUid, sortedPreviewStudents, profile]);
+
+  const activeAttendanceDir = useMemo(() => {
+    if (isStaff && previewStudentUid) {
+      return previewDirectory.find((d) => d.uid === previewStudentUid) || null;
+    }
+    return studentDirEntry;
+  }, [isStaff, previewStudentUid, previewDirectory, studentDirEntry]);
+
+  const activeAttendanceClassLabel = useMemo(() => {
+    const cid = activeAttendanceDir?.classId || activeAttendanceStudent.classId || effectiveClassId;
+    return allClasses.find((c) => c.id === cid)?.className || 'Class 4';
+  }, [allClasses, activeAttendanceDir?.classId, activeAttendanceStudent.classId, effectiveClassId]);
+
+  const resolvedAttendanceRecords = useMemo(() => {
+    if (isStaff && allAttendanceRecords && previewStudentUid) {
+      return allAttendanceRecords
+        .filter((r) => r.studentId === previewStudentUid)
+        .sort((a, b) => b.date.localeCompare(a.date));
+    }
+    return attendanceRecords;
+  }, [isStaff, allAttendanceRecords, previewStudentUid, attendanceRecords]);
+
+  useEffect(() => {
+    setLiveAttendance(resolvedAttendanceRecords);
+    if (resolvedAttendanceRecords.length > 0) {
+      setAttendanceUpdatedAt(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      );
+    }
+  }, [resolvedAttendanceRecords]);
 
   const refreshAttendanceNow = useCallback(async () => {
-    if (!profile.uid) return;
+    if (!activeAttendanceStudent.uid) return;
     setRefreshingAttendance(true);
     try {
-      const res = await fetchStudentAttendance(profile.uid);
+      const res = await fetchStudentAttendance(activeAttendanceStudent.uid);
       setLiveAttendance(res.records);
       setAttendanceUpdatedAt(
         new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -312,7 +378,7 @@ export function StudentPortal({
     } finally {
       setRefreshingAttendance(false);
     }
-  }, [profile.uid]);
+  }, [activeAttendanceStudent.uid]);
 
   useEffect(() => {
     setLiveProgress(progressList);
@@ -933,6 +999,42 @@ export function StudentPortal({
 
   return (
     <div className="space-y-6">
+      {/* Staff-only Student Selector so Student View mirrors a particular student's live attendance */}
+      {isStaff && sortedPreviewStudents.length > 0 && activeNav !== 'profile' && (
+        <div className="bg-sky-50/70 border border-sky-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-bold text-[#0B1B4A]">Student View:</span>
+            <select
+              value={activeAttendanceStudent.uid}
+              onChange={(e) => setPreviewStudentUid(e.target.value)}
+              aria-label="Select student to view attendance"
+              className="px-3 py-1.5 text-xs font-semibold border border-sky-300 rounded-lg bg-white text-[#0B1B4A]"
+            >
+              {sortedPreviewStudents.map((s) => {
+                const d = previewDirectory.find((entry) => entry.uid === s.uid);
+                const cls =
+                  allClasses.find((c) => c.id === (d?.classId || s.classId))?.className || '';
+                const count = allAttendanceRecords
+                  ? allAttendanceRecords.filter((r) => r.studentId === s.uid).length
+                  : 0;
+                return (
+                  <option key={s.uid} value={s.uid}>
+                    {d?.registerNumber ? `${d.registerNumber} — ` : ''}
+                    {s.name}
+                    {cls ? ` (${cls})` : ''}
+                    {allAttendanceRecords ? ` · ${count} day${count === 1 ? '' : 's'}` : ''}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+          <span className="text-[11px] font-medium text-[#0284C7]">
+            Live attendance synced from Admin Panel
+            {attendanceUpdatedAt ? ` · Updated ${attendanceUpdatedAt}` : ''}
+          </span>
+        </div>
+      )}
+
       {/* Persistent Class & Subject Selector */}
       {activeNav !== 'profile' && (
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
@@ -1348,13 +1450,13 @@ export function StudentPortal({
             </div>
           )}
 
-          {/* Weekend Attendance (Saturday & Sunday) — fetched dynamically from Admin Panel */}
+          {/* Weekend Attendance (Saturday & Sunday) — synced live from Admin Panel */}
           {latestWeekend && (() => {
             const latestWaMsg = buildWeekendAttendanceWhatsAppMessage({
-              studentName: profile.name,
-              registerNumber: studentDirEntry?.registerNumber || undefined,
-              schoolName: studentDirEntry?.schoolName || undefined,
-              className: studentClassLabel,
+              studentName: activeAttendanceStudent.name,
+              registerNumber: activeAttendanceDir?.registerNumber || undefined,
+              schoolName: activeAttendanceDir?.schoolName || undefined,
+              className: activeAttendanceClassLabel,
               saturdayDate: latestWeekend.saturdayDate,
               sundayDate: latestWeekend.sundayDate,
               saturdayStatus: latestWeekend.saturdayRecord?.status || null,
@@ -1362,7 +1464,7 @@ export function StudentPortal({
               saturdayNote: latestWeekend.saturdayRecord?.note || undefined,
               sundayNote: latestWeekend.sundayRecord?.note || undefined,
             });
-            const latestWaHref = buildWhatsAppHref(latestWaMsg, studentDirEntry?.phone);
+            const latestWaHref = buildWhatsAppHref(latestWaMsg, activeAttendanceDir?.phone);
             return (
               <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden">
                 <div className="h-1 w-full bg-[#7CB518]" />
@@ -1372,6 +1474,9 @@ export function StudentPortal({
                       <div className="flex items-center gap-2 text-xs font-semibold text-[#65A30D] mb-0.5">
                         <CalendarCheck2 className="w-4 h-4" />
                         Weekend Class Attendance · {latestWeekend.label}
+                        {isStaff && activeAttendanceStudent.uid !== profile.uid
+                          ? ` · ${activeAttendanceStudent.name}`
+                          : ''}
                       </div>
                       <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
                         Saturday &amp; Sunday Status
@@ -2390,10 +2495,12 @@ export function StudentPortal({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="font-display text-2xl font-bold text-[#0B1B4A]">
-                  My Class Attendance
+                  {isStaff && activeAttendanceStudent.uid !== profile.uid
+                    ? `${activeAttendanceStudent.name} — Class Attendance`
+                    : 'My Class Attendance'}
                 </h1>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  nattonskillxjunior · Live Saturday &amp; Sunday attendance fetched from Admin Panel
+                  nattonskillxjunior · Live Saturday &amp; Sunday attendance synced automatically from Admin Panel
                   {attendanceUpdatedAt ? ` · Updated ${attendanceUpdatedAt}` : ''}
                 </p>
               </div>
@@ -2466,10 +2573,10 @@ export function StudentPortal({
                   <tbody className="divide-y divide-slate-100">
                     {weekendWeeks.map((week) => {
                       const waMsg = buildWeekendAttendanceWhatsAppMessage({
-                        studentName: profile.name,
-                        registerNumber: studentDirEntry?.registerNumber || undefined,
-                        schoolName: studentDirEntry?.schoolName || undefined,
-                        className: studentClassLabel,
+                        studentName: activeAttendanceStudent.name,
+                        registerNumber: activeAttendanceDir?.registerNumber || undefined,
+                        schoolName: activeAttendanceDir?.schoolName || undefined,
+                        className: activeAttendanceClassLabel,
                         saturdayDate: week.saturdayDate,
                         sundayDate: week.sundayDate,
                         saturdayStatus: week.saturdayRecord?.status || null,
@@ -2477,7 +2584,7 @@ export function StudentPortal({
                         saturdayNote: week.saturdayRecord?.note || undefined,
                         sundayNote: week.sundayRecord?.note || undefined,
                       });
-                      const waHref = buildWhatsAppHref(waMsg, studentDirEntry?.phone);
+                      const waHref = buildWhatsAppHref(waMsg, activeAttendanceDir?.phone);
                       const notes = [
                         week.saturdayRecord?.note ? `Sat: ${week.saturdayRecord.note}` : '',
                         week.sundayRecord?.note ? `Sun: ${week.sundayRecord.note}` : '',

@@ -158,9 +158,15 @@ export function AttendancePanel({
         actor: { uid: actor.uid, name: actor.name },
       });
       await onRefresh();
-      setNotice(
-        `Saved date-wise attendance for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate}.`
-      );
+      if (res.synced) {
+        setNotice(
+          `Saved & synced attendance for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate}. It will reflect automatically in Student View and Student Portal.`
+        );
+      } else {
+        setErrorMsg(
+          `Saved locally for ${res.savedCount} student${res.savedCount === 1 ? '' : 's'} on ${selectedDate}, but failed to sync to the cloud${res.error ? ` (${res.error})` : ''}. Students on other devices will not see this until it syncs.`
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not save attendance.');
     } finally {
