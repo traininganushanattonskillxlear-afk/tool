@@ -262,3 +262,115 @@ export function buildWeekendAttendanceWhatsAppMessage(params: {
   lines.push(INSTITUTION_NAME);
   return lines.join('\n');
 }
+
+export interface WeekendGroupAttendanceStudentRow {
+  studentName: string;
+  registerNumber?: string;
+  className?: string;
+  saturdayStatus?: AttendanceStatus | null;
+  sundayStatus?: AttendanceStatus | null;
+}
+
+function compactAttendanceStatus(status?: AttendanceStatus | null): string {
+  if (status === 'present') return 'Present';
+  if (status === 'late') return 'Late';
+  if (status === 'absent') return 'Absent';
+  if (status === 'excused') return 'Excused';
+  return 'Not Marked';
+}
+
+export function buildWeekendGroupAttendanceWhatsAppMessage(params: {
+  groupName: string;
+  classLabel?: string;
+  saturdayDate: string;
+  sundayDate: string;
+  students: WeekendGroupAttendanceStudentRow[];
+  portalUrl?: string;
+}): string {
+  const satLabel = formatReadableDate(params.saturdayDate);
+  const sunLabel = formatReadableDate(params.sundayDate);
+  const satShort = formatShortDate(params.saturdayDate);
+  const sunShort = formatShortDate(params.sundayDate);
+
+  const total = params.students.length;
+  let satPresent = 0;
+  let satLate = 0;
+  let satAbsent = 0;
+  let satExcused = 0;
+  let satUnmarked = 0;
+
+  let sunPresent = 0;
+  let sunLate = 0;
+  let sunAbsent = 0;
+  let sunExcused = 0;
+  let sunUnmarked = 0;
+
+  let bothAttended = 0;
+
+  for (const s of params.students) {
+    if (s.saturdayStatus === 'present') satPresent++;
+    else if (s.saturdayStatus === 'late') satLate++;
+    else if (s.saturdayStatus === 'absent') satAbsent++;
+    else if (s.saturdayStatus === 'excused') satExcused++;
+    else satUnmarked++;
+
+    if (s.sundayStatus === 'present') sunPresent++;
+    else if (s.sundayStatus === 'late') sunLate++;
+    else if (s.sundayStatus === 'absent') sunAbsent++;
+    else if (s.sundayStatus === 'excused') sunExcused++;
+    else sunUnmarked++;
+
+    if (isAttendedStatus(s.saturdayStatus) && isAttendedStatus(s.sundayStatus)) {
+      bothAttended++;
+    }
+  }
+
+  const formatDayStats = (
+    present: number,
+    late: number,
+    absent: number,
+    excused: number,
+    unmarked: number
+  ) => {
+    const parts = [`${present} Present`];
+    if (late > 0) parts.push(`${late} Late`);
+    parts.push(`${absent} Absent`);
+    if (excused > 0) parts.push(`${excused} Excused`);
+    if (unmarked > 0) parts.push(`${unmarked} Not Marked`);
+    return parts.join(' | ');
+  };
+
+  const bothPct = total > 0 ? Math.round((bothAttended / total) * 100) : 0;
+
+  const lines = [
+    `*${params.groupName}* — Weekend Attendance Overview`,
+    `━━━━━━━━━━━━━━━━━━`,
+    `Institution: ${INSTITUTION_NAME}`,
+    `Weekend: Sat (${satLabel}) & Sun (${sunLabel})`,
+    `Class: ${params.classLabel || 'All Classes'}`,
+    `Total Students: ${total}`,
+    '',
+    `*Summary*`,
+    `Saturday (${satShort}): ${formatDayStats(satPresent, satLate, satAbsent, satExcused, satUnmarked)}`,
+    `Sunday (${sunShort}): ${formatDayStats(sunPresent, sunLate, sunAbsent, sunExcused, sunUnmarked)}`,
+    `Both Days Attended: ${bothAttended}/${total} (${bothPct}%)`,
+  ];
+
+  if (total > 0) {
+    lines.push('');
+    lines.push(`*Student-wise Attendance*`);
+    params.students.forEach((s, idx) => {
+      const regPart = s.registerNumber ? `${s.registerNumber} · ` : '';
+      const clsPart = s.className ? ` (${s.className})` : '';
+      lines.push(
+        `${idx + 1}. ${regPart}${s.studentName}${clsPart} — Sat: ${compactAttendanceStatus(s.saturdayStatus)} | Sun: ${compactAttendanceStatus(s.sundayStatus)}`
+      );
+    });
+  }
+
+  lines.push('');
+  lines.push(`Student Portal: ${params.portalUrl || getStudentLoginUrl()}`);
+  lines.push(`— ${INSTITUTION_NAME}`);
+  return lines.join('\n');
+}
+

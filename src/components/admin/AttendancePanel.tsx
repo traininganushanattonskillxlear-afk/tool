@@ -1,13 +1,35 @@
-import { CalendarCheck2, CheckCircle2, Download, Loader2, MessageCircle } from 'lucide-react';
+import {
+  CalendarCheck2,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCopy,
+  Download,
+  Eye,
+  Loader2,
+  MessageCircle,
+  Search,
+  Share2,
+  Users,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { buildWhatsAppHref } from '../../lib/adminUserProvisioning.ts';
 import {
+  addDays,
   buildWeekendAttendanceWhatsAppMessage,
+  buildWeekendGroupAttendanceWhatsAppMessage,
+  formatIsoDate,
+  formatReadableDate,
   formatShortDate,
   getDayOfWeekLabel,
   getWeekendPairForDate,
+  isAttendedStatus,
+  parseIsoDate,
+  type WeekendPair,
 } from '../../lib/attendanceUtils.ts';
 import { mergeClassesWithDefaults } from '../../lib/classOptions.ts';
+import { OFFICIAL_BATCH_GROUP_NAME } from '../../lib/coveredTopicsShare.ts';
 import { extractRegisterNumberFromUser, saveAttendanceBatch } from '../../lib/curriculumService.ts';
 import type {
   AttendanceRecord,
@@ -57,7 +79,15 @@ export function AttendancePanel({
   onRefresh,
 }: AttendancePanelProps) {
   const allClasses = useMemo(() => mergeClassesWithDefaults(classes), [classes]);
+  const [activeTab, setActiveTab] = useState<'mark' | 'view'>('mark');
   const [selectedDate, setSelectedDate] = useState(todayIso);
+  const [viewWeekendKey, setViewWeekendKey] = useState(() => getWeekendPairForDate(todayIso()).key);
+  const [viewSearch, setViewSearch] = useState('');
+  const [viewStatusFilter, setViewStatusFilter] = useState<
+    'all' | 'both' | 'sat_only' | 'sun_only' | 'absent_both' | 'unmarked'
+  >('all');
+  const [showGroupPreview, setShowGroupPreview] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedClassId, setSelectedClassId] = useState('all');
   const [draftStatus, setDraftStatus] = useState<Record<string, AttendanceStatus>>({});
   const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
@@ -226,8 +256,318 @@ export function AttendancePanel({
     return '—';
   };
 
+  const copyText = async (text: string, id: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+        setCopiedId(id);
+        setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+      } catch {
+        // Ignore clipboard errors in restricted environments
+      }
+      textarea.remove();
+    }
+  };
+
+  // All weekends present in attendanceRecords + active & current weekends (newest first)
+  const availableWeekends = useMemo<WeekendPair[]>(() => {
+    const map = new Map<string, WeekendPair>();
+    const addPair = (iso: string) => {
+      const pair = getWeekendPairForDate(iso);
+      if (!map.has(pair.key)) map.set(pair.key, pair);
+    };
+    addPair(todayIso());
+    addPair(selectedDate);
+    addPair(viewWeekendKey);
+    for (const r of attendanceRecords) {
+      if (r.date) addPair(r.date);
+    }
+    return Array.from(map.values()).sort((a, b) => b.key.localeCompare(a.key));
+  }, [attendanceRecords, selectedDate, viewWeekendKey]);
+
+  const viewWeekend = useMemo<WeekendPair>(
+    () => getWeekendPairForDate(viewWeekendKey),
+    [viewWeekendKey]
+  );
+
+  const shiftViewWeekend = (weekDelta: number) => {
+    const base = parseIsoDate(viewWeekend.saturday);
+    if (!base) return;
+    const nextSat = addDays(base, weekDelta * 7);
+    setViewWeekendKey(getWeekendPairForDate(formatIsoDate(nextSat)).key);
+  };
+
+  // Pre-build quick lookup map for saved records on the selected View weekend
+  const viewSavedByStudent = useMemo(() => {
+    const map = new Map<string, { sat?: AttendanceRecord; sun?: AttendanceRecord }>();
+    for (const r of attendanceRecords) {
+      if (r.date !== viewWeekend.saturday && r.date !== viewWeekend.sunday) continue;
+      let entry = map.get(r.studentId);
+      if (!entry) {
+        entry = {};
+        map.set(r.studentId, entry);
+      }
+      if (r.date === viewWeekend.saturday) entry.sat = r;
+      if (r.date === viewWeekend.sunday) entry.sun = r;
+    }
+    return map;
+  }, [attendanceRecords, viewWeekend.saturday, viewWeekend.sunday]);
+
+  const viewRows = useMemo(() => {
+    return visibleStudents.map((s) => {
+      const dir = dirByUid.get(s.uid);
+      const regNo = extractRegisterNumberFromUser(s, dir) || '';
+      const classLabel = allClasses.find((c) => c.id === s.classId)?.className || 'Class 4';
+      const saved = viewSavedByStudent.get(s.uid);
+      const satStatus: AttendanceStatus | null = saved?.sat?.status || null;
+      const sunStatus: AttendanceStatus | null = saved?.sun?.status || null;
+      const satNote = (saved?.sat?.note || '').trim();
+      const sunNote = (saved?.sun?.note || '').trim();
+      const satAtt = isAttendedStatus(satStatus);
+      const sunAtt = isAttendedStatus(sunStatus);
+      const daysAttended = (satAtt ? 1 : 0) + (sunAtt ? 1 : 0);
+      const waMessage = buildWeekendAttendanceWhatsAppMessage({
+        studentName: s.name,
+        registerNumber: regNo || undefined,
+        schoolName: dir?.schoolName || undefined,
+        className: classLabel,
+        saturdayDate: viewWeekend.saturday,
+        sundayDate: viewWeekend.sunday,
+        saturdayStatus: satStatus,
+        sundayStatus: sunStatus,
+        saturdayNote: satNote || undefined,
+        sundayNote: sunNote || undefined,
+      });
+      return {
+        student: s,
+        dir,
+        regNo,
+        classLabel,
+        satStatus,
+        sunStatus,
+        satNote,
+        sunNote,
+        satAtt,
+        sunAtt,
+        daysAttended,
+        waMessage,
+        waHref: buildWhatsAppHref(waMessage, dir?.phone),
+      };
+    });
+  }, [visibleStudents, dirByUid, allClasses, viewSavedByStudent, viewWeekend.saturday, viewWeekend.sunday]);
+
+  const viewSummary = useMemo(() => {
+    const total = viewRows.length;
+    let satPresent = 0;
+    let satLate = 0;
+    let satAbsent = 0;
+    let satExcused = 0;
+    let satUnmarked = 0;
+
+    let sunPresent = 0;
+    let sunLate = 0;
+    let sunAbsent = 0;
+    let sunExcused = 0;
+    let sunUnmarked = 0;
+
+    let bothAttended = 0;
+    let totalAttendedSlots = 0;
+    let totalMarkedSlots = 0;
+
+    for (const row of viewRows) {
+      if (row.satStatus === 'present') satPresent++;
+      else if (row.satStatus === 'late') satLate++;
+      else if (row.satStatus === 'absent') satAbsent++;
+      else if (row.satStatus === 'excused') satExcused++;
+      else satUnmarked++;
+
+      if (row.sunStatus === 'present') sunPresent++;
+      else if (row.sunStatus === 'late') sunLate++;
+      else if (row.sunStatus === 'absent') sunAbsent++;
+      else if (row.sunStatus === 'excused') sunExcused++;
+      else sunUnmarked++;
+
+      if (row.satStatus) totalMarkedSlots++;
+      if (row.sunStatus) totalMarkedSlots++;
+      if (row.satAtt) totalAttendedSlots++;
+      if (row.sunAtt) totalAttendedSlots++;
+      if (row.satAtt && row.sunAtt) bothAttended++;
+    }
+
+    const weekendRate =
+      totalMarkedSlots > 0 ? Math.round((totalAttendedSlots / totalMarkedSlots) * 100) : null;
+
+    return {
+      total,
+      satPresent,
+      satLate,
+      satAbsent,
+      satExcused,
+      satUnmarked,
+      sunPresent,
+      sunLate,
+      sunAbsent,
+      sunExcused,
+      sunUnmarked,
+      bothAttended,
+      weekendRate,
+      totalMarkedSlots,
+    };
+  }, [viewRows]);
+
+  const filteredViewRows = useMemo(() => {
+    const q = viewSearch.trim().toLowerCase();
+    return viewRows.filter((row) => {
+      if (viewStatusFilter === 'both' && !(row.satAtt && row.sunAtt)) return false;
+      if (viewStatusFilter === 'sat_only' && !(row.satAtt && !row.sunAtt)) return false;
+      if (viewStatusFilter === 'sun_only' && !(!row.satAtt && row.sunAtt)) return false;
+      if (
+        viewStatusFilter === 'absent_both' &&
+        !(row.satStatus === 'absent' && row.sunStatus === 'absent')
+      ) {
+        return false;
+      }
+      if (viewStatusFilter === 'unmarked' && !(!row.satStatus || !row.sunStatus)) return false;
+      if (!q) return true;
+      return (
+        row.student.name.toLowerCase().includes(q) ||
+        row.regNo.toLowerCase().includes(q) ||
+        (row.dir?.schoolName || '').toLowerCase().includes(q) ||
+        (row.dir?.username || '').toLowerCase().includes(q) ||
+        row.classLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [viewRows, viewSearch, viewStatusFilter]);
+
+  const selectedClassLabel =
+    selectedClassId === 'all'
+      ? 'All Classes (4–9)'
+      : allClasses.find((c) => c.id === selectedClassId)?.className || selectedClassId;
+
+  const groupOverviewMessage = useMemo(
+    () =>
+      buildWeekendGroupAttendanceWhatsAppMessage({
+        groupName: OFFICIAL_BATCH_GROUP_NAME,
+        classLabel: selectedClassLabel,
+        saturdayDate: viewWeekend.saturday,
+        sundayDate: viewWeekend.sunday,
+        students: viewRows.map((r) => ({
+          studentName: r.student.name,
+          registerNumber: r.regNo || undefined,
+          className: selectedClassId === 'all' ? r.classLabel : undefined,
+          saturdayStatus: r.satStatus,
+          sundayStatus: r.sunStatus,
+        })),
+      }),
+    [selectedClassLabel, selectedClassId, viewWeekend.saturday, viewWeekend.sunday, viewRows]
+  );
+
+  const groupOverviewWhatsAppHref = buildWhatsAppHref(groupOverviewMessage);
+
+  const handleExportBothDaysCsv = () => {
+    const headers = [
+      'Weekend',
+      'Reg. No.',
+      'Student Name',
+      'School Name',
+      'Class',
+      `Saturday (${viewWeekend.saturday})`,
+      'Saturday Note',
+      `Sunday (${viewWeekend.sunday})`,
+      'Sunday Note',
+      'Days Attended (of 2)',
+      'Parent Phone',
+    ];
+    const rows = filteredViewRows.map((r) => [
+      viewWeekend.label,
+      r.regNo,
+      r.student.name,
+      r.dir?.schoolName || '',
+      r.classLabel,
+      shortStatus(r.satStatus),
+      r.satNote,
+      shortStatus(r.sunStatus),
+      r.sunNote,
+      `${r.daysAttended}/2`,
+      r.dir?.phone || '',
+    ]);
+    const csv = [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `weekend_attendance_${selectedClassId}_${viewWeekend.saturday}_${viewWeekend.sunday}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const jumpToMarkDate = (isoDate: string) => {
+    setSelectedDate(isoDate);
+    setActiveTab('mark');
+  };
+
   return (
     <div className="space-y-5">
+      {/* Mode Tabs: Mark Attendance vs View Attendance (Both Days) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Attendance views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'mark'}
+            onClick={() => setActiveTab('mark')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg cursor-pointer transition-colors ${
+              activeTab === 'mark'
+                ? 'bg-[#0B1B4A] text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <CalendarCheck2 className="w-3.5 h-3.5" />
+            Mark Attendance
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'view'}
+            onClick={() => {
+              setViewWeekendKey(activeWeekend.key);
+              setActiveTab('view');
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg cursor-pointer transition-colors ${
+              activeTab === 'view'
+                ? 'bg-[#0B1B4A] text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+            View Attendance
+            <span
+              className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                activeTab === 'view' ? 'bg-white/20 text-white' : 'bg-sky-50 text-sky-700'
+              }`}
+            >
+              Sat &amp; Sun
+            </span>
+          </button>
+        </div>
+
+        <div className="text-[11px] text-slate-500 px-2">
+          {attendanceSynced ? 'Synced with Student Register' : 'Local preview · syncing'}
+        </div>
+      </div>
+
       {notice && (
         <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm px-4 py-3 rounded-lg">
           {notice}
@@ -239,8 +579,403 @@ export function AttendancePanel({
         </div>
       )}
 
-      {/* Controls — Date-wise & Class-wise only */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+      {activeTab === 'view' ? (
+        <div className="space-y-5">
+          {/* Weekend & Filter Controls */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">
+                    Weekend (Saturday &amp; Sunday)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => shiftViewWeekend(-1)}
+                      className="p-1.5 border border-slate-200 rounded-lg bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                      title="Previous weekend"
+                      aria-label="Previous weekend"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <select
+                      value={viewWeekend.key}
+                      onChange={(e) => setViewWeekendKey(e.target.value)}
+                      className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-[#F8FAFC] text-[#0B1B4A]"
+                    >
+                      {availableWeekends.map((w) => (
+                        <option key={w.key} value={w.key}>
+                          {w.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => shiftViewWeekend(1)}
+                      className="p-1.5 border border-slate-200 rounded-lg bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                      title="Next weekend"
+                      aria-label="Next weekend"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Status Filter</label>
+                  <select
+                    value={viewStatusFilter}
+                    onChange={(e) =>
+                      setViewStatusFilter(e.target.value as typeof viewStatusFilter)
+                    }
+                    className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-[#F8FAFC]"
+                  >
+                    <option value="all">All Students</option>
+                    <option value="both">Both Days Attended (2/2)</option>
+                    <option value="sat_only">Attended Sat Only (1/2)</option>
+                    <option value="sun_only">Attended Sun Only (1/2)</option>
+                    <option value="absent_both">Absent Both Days</option>
+                    <option value="unmarked">Has Unmarked Day</option>
+                  </select>
+                </div>
+
+                <div className="min-w-[200px]">
+                  <label className="block text-xs text-slate-500 mb-1">Search Student</label>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={viewSearch}
+                      onChange={(e) => setViewSearch(e.target.value)}
+                      placeholder="Name, Reg. No., school..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-[#F8FAFC]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => jumpToMarkDate(viewWeekend.saturday)}
+                  className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Edit Sat ({formatShortDate(viewWeekend.saturday)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => jumpToMarkDate(viewWeekend.sunday)}
+                  className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Edit Sun ({formatShortDate(viewWeekend.sunday)})
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportBothDaysCsv}
+                  disabled={filteredViewRows.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 text-[#0B1B4A] bg-white rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export 2-Day CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSelectedClassId('all')}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border cursor-pointer transition-colors ${
+                  selectedClassId === 'all'
+                    ? 'bg-[#0B1B4A] text-white border-[#0B1B4A]'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                All Classes
+              </button>
+              {allClasses.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setSelectedClassId(c.id)}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border cursor-pointer transition-colors ${
+                    selectedClassId === c.id
+                      ? 'bg-[#00A8E8] text-[#06102E] border-[#00A8E8]'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {c.className}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Both-Days KPI Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Total Students</div>
+              <div className="font-display text-2xl font-bold text-[#0B1B4A] tabular-nums mt-0.5">
+                {viewSummary.total}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">{selectedClassLabel}</div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">
+                Saturday ({formatShortDate(viewWeekend.saturday)})
+              </div>
+              <div className="font-display text-2xl font-bold text-emerald-700 tabular-nums mt-0.5">
+                {viewSummary.satPresent + viewSummary.satLate}
+                <span className="text-sm font-normal text-slate-400">/{viewSummary.total}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {viewSummary.satAbsent} abs · {viewSummary.satUnmarked} pending
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">
+                Sunday ({formatShortDate(viewWeekend.sunday)})
+              </div>
+              <div className="font-display text-2xl font-bold text-emerald-700 tabular-nums mt-0.5">
+                {viewSummary.sunPresent + viewSummary.sunLate}
+                <span className="text-sm font-normal text-slate-400">/{viewSummary.total}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {viewSummary.sunAbsent} abs · {viewSummary.sunUnmarked} pending
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Both Days Attended</div>
+              <div className="font-display text-2xl font-bold text-[#0284C7] tabular-nums mt-0.5">
+                {viewSummary.bothAttended}
+                <span className="text-sm font-normal text-slate-400">/{viewSummary.total}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">2/2 weekend days</div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Weekend Rate</div>
+              <div className="font-display text-2xl font-bold text-[#0B1B4A] tabular-nums mt-0.5">
+                {viewSummary.weekendRate !== null ? `${viewSummary.weekendRate}%` : '—'}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {viewSummary.totalMarkedSlots} marked slots
+              </div>
+            </div>
+          </div>
+
+          {/* WhatsApp Group Overview Share Card */}
+          <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Users className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-[#0B1B4A]">
+                    Share Weekend Attendance Overview to Group
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Sends both <strong>Saturday ({formatReadableDate(viewWeekend.saturday)})</strong> and{' '}
+                    <strong>Sunday ({formatReadableDate(viewWeekend.sunday)})</strong> summary + student-wise list. Opens WhatsApp so you can choose{' '}
+                    <strong className="text-emerald-800">{OFFICIAL_BATCH_GROUP_NAME}</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowGroupPreview((prev) => !prev)}
+                  className="px-3 py-1.5 text-xs font-medium border border-emerald-300 bg-white text-emerald-900 rounded-lg hover:bg-emerald-50 cursor-pointer"
+                >
+                  {showGroupPreview ? 'Hide Preview' : 'Preview Message'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void copyText(groupOverviewMessage, 'group_overview')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-emerald-300 bg-white text-emerald-800 rounded-lg hover:bg-emerald-100 cursor-pointer"
+                >
+                  {copiedId === 'group_overview' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <ClipboardCopy className="w-3.5 h-3.5" />
+                      Copy Overview
+                    </>
+                  )}
+                </button>
+                <a
+                  href={groupOverviewWhatsAppHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  Share Overview to Group
+                </a>
+              </div>
+            </div>
+
+            {showGroupPreview && (
+              <pre className="bg-white border border-emerald-200 rounded-lg p-3 text-xs text-slate-700 whitespace-pre-wrap font-sans max-h-64 overflow-y-auto">
+                {groupOverviewMessage}
+              </pre>
+            )}
+          </div>
+
+          {/* Both-Days Comparison Table + Individual Parent Share */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#0B1B4A]">
+                  Both Days Attendance — {viewWeekend.label}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Showing {filteredViewRows.length} of {viewRows.length} student
+                  {viewRows.length === 1 ? '' : 's'} · Use <strong>Share to Parent</strong> to send both Saturday &amp; Sunday attendance directly to each parent on WhatsApp.
+                </p>
+              </div>
+              <span className="font-mono text-xs text-slate-500 tabular-nums">
+                Sat {formatShortDate(viewWeekend.saturday)} &amp; Sun {formatShortDate(viewWeekend.sunday)}
+              </span>
+            </div>
+
+            {filteredViewRows.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500">
+                {viewRows.length === 0
+                  ? 'No students registered in this class yet.'
+                  : 'No students match the selected search or status filter.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-[#F8FAFC] text-xs text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Reg. No.</th>
+                      <th className="px-4 py-3 font-medium">Student &amp; School</th>
+                      <th className="px-4 py-3 font-medium">Class</th>
+                      <th className="px-4 py-3 font-medium">
+                        Saturday ({formatShortDate(viewWeekend.saturday)})
+                      </th>
+                      <th className="px-4 py-3 font-medium">
+                        Sunday ({formatShortDate(viewWeekend.sunday)})
+                      </th>
+                      <th className="px-4 py-3 font-medium">2-Day Status</th>
+                      <th className="px-4 py-3 font-medium text-right">Share to Parent</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredViewRows.map((row) => {
+                      const copyKey = `parent_${row.student.uid}`;
+                      const daySummaryClass =
+                        row.daysAttended === 2
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : row.daysAttended === 1
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : !row.satStatus && !row.sunStatus
+                              ? 'bg-slate-50 text-slate-500 border-slate-200'
+                              : 'bg-red-50 text-red-700 border-red-200';
+                      const daySummaryLabel =
+                        row.daysAttended === 2
+                          ? '2/2 Both Days'
+                          : row.satAtt
+                            ? '1/2 Sat Only'
+                            : row.sunAtt
+                              ? '1/2 Sun Only'
+                              : !row.satStatus && !row.sunStatus
+                                ? 'Not Marked'
+                                : '0/2 Absent';
+
+                      return (
+                        <tr key={row.student.uid} className="hover:bg-slate-50">
+                          <td className="px-5 py-3 font-mono text-xs font-bold text-[#0284C7] whitespace-nowrap">
+                            {row.regNo || '—'}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-[#0B1B4A]">{row.student.name}</div>
+                            <div className="text-xs text-slate-500">
+                              {row.dir?.schoolName || row.dir?.username || row.student.email}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {row.dir?.phone ? `Parent: ${row.dir.phone}` : 'No parent phone saved'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                            {row.classLabel}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 text-xs font-semibold rounded-md border ${badgeTone(row.satStatus)}`}
+                            >
+                              {row.satStatus ? shortStatus(row.satStatus) : 'Not Marked'}
+                            </span>
+                            {row.satNote && (
+                              <div className="text-[11px] text-slate-500 mt-1 max-w-[160px]">
+                                {row.satNote}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 text-xs font-semibold rounded-md border ${badgeTone(row.sunStatus)}`}
+                            >
+                              {row.sunStatus ? shortStatus(row.sunStatus) : 'Not Marked'}
+                            </span>
+                            {row.sunNote && (
+                              <div className="text-[11px] text-slate-500 mt-1 max-w-[160px]">
+                                {row.sunNote}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 text-xs font-semibold rounded-md border ${daySummaryClass}`}
+                            >
+                              {daySummaryLabel}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void copyText(row.waMessage, copyKey)}
+                                className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer"
+                                title="Copy parent message"
+                                aria-label={`Copy attendance message for ${row.student.name}`}
+                              >
+                                {copiedId === copyKey ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <ClipboardCopy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <a
+                                href={row.waHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+                                title={`Share Sat & Sun attendance to parent on WhatsApp${row.dir?.phone ? ` (${row.dir.phone})` : ''}`}
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                Share to Parent
+                              </a>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Controls — Date-wise & Class-wise only */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="flex flex-wrap items-end gap-3">
             <div>
@@ -511,6 +1246,8 @@ export function AttendancePanel({
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }
